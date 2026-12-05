@@ -1,0 +1,1000 @@
+// Qwen4-35B-A3B (qwen4exp) Metal + Apple Silicon AMX + SSD-streaming ArchBackend for smol-metal.
+// Reference architecture: ggml-org/llama.cpp src/models/qwen4exp.cpp (PR #33626).
+//   - 40 layers (3:1 ratio = 30 Gated DeltaNet + 10 Qwen Sparse Attention / QSA)
+//   - 4-stream Hyper-Connections (hc_attn_*, hc_ffn_*, hc_head_*)
+//   - 256 routed experts (top-8 softmax, SSD-streamed via ExpertCache + MTLIO->MTLSharedEvent + AMX) + 1 gated shared expert
+//   - 20.5B Engram / PLE n-gram hash table at Layer 2 (0 MiB wired RAM, lazy SSD pread per token)
+//   - Q8_0 KV cache on the 10 QSA layers (2 KV heads * 256 head_dim = 512 width -> only ~170 MiB @ 16K ctx!)
+
+#include "smol/arch.h"
+#include "core/metal_runtime.h"
+#include "core/gguf_utils.h"
+#include "core/expert_cache.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace smol {
+
+namespace {
+
+struct Qwen4HParams {
+    int n_embd          = 2048;
+    int n_layer         = 40;
+    int n_vocab         = 151936;
+    int n_vocab_pad     = 151936;
+    int n_head          = 16;
+    int n_head_kv       = 2;
+    int head_dim        = 256;
+    int rope_dim        = 64;
+    float rope_base     = 10000000.0f;
+    float rms_eps       = 1e-6f;
+
+    // MoE
+    int n_expert        = 256;
+    int n_expert_used   = 8;
+    int n_ff_exp        = 512;
+    int n_ff_shexp      = 512;
+    float exp_w_scale   = 1.0f;
+
+    // Hyper-Connections
+    int hc              = 4;
+    int hc_low_rank     = 64;
+
+    // Gated DeltaNet
+    int ssm_d_conv      = 4;
+    int ssm_d_inner     = 4096; // 32 * 128
+    int ssm_d_state     = 128;
+    int ssm_dt_rank     = 32;   // n_v_heads
+    int ssm_n_group     = 16;   // n_k_heads
+
+    // PLE / Engram
+    int ple_layer       = -1;
+    int ple_ngram_size  = 0;
+    int ple_heads_per   = 0;
+    int ple_n_heads     = 0;
+    int ple_head_dim    = 0;
+    int ple_conv_kernel = 0;
+    int ple_eos_id      = 0;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint32_t> ple_head_offsets;
+    std::vector<uint32_t> ple_head_vocabs;
+
+    std::vector<bool> is_recr; // true = Gated DeltaNet, false = QSA
+};
+
+struct Qwen4Layer {
+    bool is_recr = true;
+    bool is_ple  = false;
+
+    // Hyper-Connections
+    TensorInfo hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject, hc_attn_down_inject;
+    TensorInfo hc_ffn_norm,  hc_ffn_down,  hc_ffn_up,  hc_ffn_inject,  hc_ffn_down_inject;
+
+    // Gated DeltaNet (if is_recr)
+    TensorInfo wqkv, wqkv_gate, wqkv_z;
+    TensorInfo ssm_conv1d, ssm_dt, ssm_a, ssm_beta, ssm_alpha, ssm_beta_alpha_cat;
+    TensorInfo ssm_norm, ssm_out;
+
+    // QSA (if !is_recr)
+    TensorInfo wq, wk, wv, wo, attn_q_norm, attn_k_norm;
+
+    // PLE (if is_ple)
+    TensorInfo ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+
+    // MoE + Shared Expert
+    TensorInfo ffn_gate_inp;
+    TensorInfo ffn_gate_inp_shexp, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+    bool       has_shexp = false;
+};
+
+class Qwen4ExpBackend final : public ArchBackend {
+public:
+    Options      opt;
+    Stats        st;
+    DumpFn       dump;
+    Qwen4HParams hp;
+    GGUFFile     gguf;
+    MetalRuntime rt;
+    IOPool       io;
+    ExpertCache  ecache;
+
+    // Global tensors (tok_embd & ple_embd stay on SSD; hc_head_* & output in resident RAM)
+    TensorInfo tok_embd, ple_embd, output;
+    float      ple_scale = 1.0f;
+    TensorInfo hc_head_norm, hc_head_down, hc_head_up;
+    std::vector<Qwen4Layer> L;
+
+    id<MTLBuffer> res = nil; // single resident weights buffer
+
+    // Persistent states across tokens
+    int n_past = 0;
+    std::vector<int32_t> tok_history; // for PLE n-gram window
+
+    // Recurrent states (30 DeltaNet layers): conv_state + S[nv, D, D]
+    std::vector<id<MTLBuffer>> gdn_conv_st; // [conv_ch * (d_conv - 1)] FP32
+    std::vector<id<MTLBuffer>> gdn_ssm_st;  // [nv * D * D] FP32
+    id<MTLBuffer>              ple_conv_st = nil; // [hc_dim * (K-1)*dil] FP32
+
+    // Q8_0 KV cache (10 QSA layers)
+    std::vector<id<MTLBuffer>> kc, vc, ks, vs;
+
+    // Scratch activation buffers (sized for UB)
+    int UB = 512;
+    id<MTLBuffer> b_res_hc = nil, b_xn = nil, b_cur = nil, b_lo = nil, b_gate = nil, b_inj = nil;
+    id<MTLBuffer> b_qkv = nil, b_z = nil, b_conv = nil, b_beta = nil, b_alpha = nil, b_attn_out = nil;
+    id<MTLBuffer> b_q = nil, b_k = nil, b_v = nil, b_q_gate = nil;
+    id<MTLBuffer> b_ple_emb = nil, b_ple_k = nil, b_ple_v = nil, b_ple_kn = nil, b_ple_qn = nil, b_ple_g = nil, b_ple_n = nil;
+    id<MTLBuffer> b_router = nil, b_shexp_g = nil, b_shexp_u = nil, b_shexp_h = nil, b_shexp_o = nil, b_shexp_s = nil;
+    id<MTLBuffer> b_xg = nil, b_gu = nil, b_up = nil, b_h = nil, b_y = nil, b_moe = nil;
+    id<MTLBuffer> b_wts = nil, b_rows = nil, b_logits = nil;
+
+    // Apple AMX scratch (dynamic token-weighted prefill offload)
+    float amx_pf_frac = getenv("SMOL_AMX_PF_FRAC") ? (float) atof(getenv("SMOL_AMX_PF_FRAC")) : 0.20f;
+    std::vector<float> amx_w1, amx_w2, amx_wd, amx_x, amx_g, amx_u, amx_h;
+
+    std::string arch_name() const override { return "qwen4exp"; }
+    int  n_vocab()     const override { return hp.n_vocab; }
+    int  n_vocab_pad() const override { return hp.n_vocab_pad; }
+    int  pos()         const override { return n_past; }
+    void set_dump(DumpFn fn) override { dump = std::move(fn); }
+    const Stats & stats() const override { return st; }
+
+    bool init(const Options & o, std::string & err) override {
+        opt = o;
+        UB = std::max(1, opt.ubatch);
+        io.start(opt.io_threads);
+
+        if (!gguf.open(opt.model, err)) return false;
+
+        // 1. Parse Qwen4 hyperparameters from GGUF metadata
+        const std::string arch = gguf.get_str("general.architecture", "qwen4exp");
+        auto k = [&](const std::string & suffix) { return arch + "." + suffix; };
+
+        hp.n_embd        = (int) gguf.get_u32(k("embedding_length"), 2048);
+        hp.n_layer       = (int) gguf.get_u32(k("block_count"), 40);
+        hp.n_head        = (int) gguf.get_u32(k("attention.head_count"), 16);
+        hp.n_head_kv     = (int) gguf.get_u32(k("attention.head_count_kv"), 2);
+        hp.head_dim      = (int) gguf.get_u32(k("attention.key_length"), 256);
+        hp.rope_dim      = (int) gguf.get_u32(k("rope.dimension_count"), 64);
+        hp.rope_base     = gguf.get_f32(k("rope.freq_base"), 10000000.0f);
+        hp.rms_eps       = gguf.get_f32(k("attention.layer_norm_rms_epsilon"), 1e-6f);
+        hp.n_expert      = (int) gguf.get_u32(k("expert_count"), 256);
+        hp.n_expert_used = (int) gguf.get_u32(k("expert_used_count"), 8);
+        hp.n_ff_exp      = (int) gguf.get_u32(k("expert_feed_forward_length"), 512);
+        hp.n_ff_shexp    = (int) gguf.get_u32(k("expert_shared_feed_forward_length"), 512);
+        hp.exp_w_scale   = gguf.get_f32(k("expert_weights_scale"), 1.0f);
+        hp.hc            = (int) gguf.get_u32(k("hyper_connection.count"), 4);
+        hp.hc_low_rank   = (int) gguf.get_u32(k("hyper_connection.low_rank"), 64);
+        hp.ssm_d_conv    = (int) gguf.get_u32(k("ssm.conv_kernel"), 4);
+        hp.ssm_d_inner   = (int) gguf.get_u32(k("ssm.inner_size"), 4096);
+        hp.ssm_d_state   = (int) gguf.get_u32(k("ssm.state_size"), 128);
+        hp.ssm_dt_rank   = (int) gguf.get_u32(k("ssm.time_step_rank"), 32);
+        hp.ssm_n_group   = (int) gguf.get_u32(k("ssm.group_count"), 16);
+
+        // Recurrent layer mask (default 3:1 Gated DeltaNet : QSA)
+        const uint32_t full_interval = gguf.get_u32(k("full_attention_interval"), 4);
+        hp.is_recr.resize(hp.n_layer);
+        for (int il = 0; il < hp.n_layer; ++il) {
+            hp.is_recr[il] = ((il + 1) % (int) std::max(1u, full_interval) != 0);
+        }
+
+        // PLE / Engram metadata
+        auto ple_layers = gguf.get_u32_arr(k("ple.layers"));
+        if (!ple_layers.empty()) {
+            hp.ple_layer       = (int) ple_layers[0];
+            hp.ple_ngram_size  = (int) gguf.get_u32(k("ple.ngram_size"), 3);
+            hp.ple_heads_per   = (int) gguf.get_u32(k("ple.heads_per_ngram"), 8);
+            hp.ple_n_heads     = (hp.ple_ngram_size - 1) * hp.ple_heads_per;
+            hp.ple_head_dim    = (int) gguf.get_u32(k("embedding_length_per_layer"), 128);
+            hp.ple_conv_kernel = (int) gguf.get_u32(k("ple.conv_kernel"), 4);
+            hp.ple_eos_id      = (int) gguf.get_u32(k("ple.eos_token_id"), 151645);
+            hp.ple_multipliers = gguf.get_u64_arr(k("ple.layer_multipliers"));
+            hp.ple_head_offsets = gguf.get_u32_arr(k("ple.head_offsets"));
+            hp.ple_head_vocabs  = gguf.get_u32_arr(k("ple.head_vocab_sizes"));
+        }
+
+        // 2. Compile Metal shaders
+        const std::vector<std::string> shaders = {
+            opt.shader_dir + "/ggml_mv.metal",
+            opt.shader_dir + "/smol_common.metal",
+            opt.shader_dir + "/qwen4exp.metal",
+        };
+        if (!rt.init(opt.model, shaders, opt.mlock, opt.verbose, err)) return false;
+
+        // 3. Classify tensors: resident vs SSD-streamed (MoE experts, token_embd, 20.5B Engram/PLE)
+        if (const auto * te = gguf.find("token_embd.weight")) {
+            tok_embd = *te;
+            hp.n_vocab = (int) te->ne[1];
+            hp.n_vocab_pad = hp.n_vocab;
+        } else {
+            err = "GGUF missing token_embd.weight";
+            return false;
+        }
+        if (const auto * pe = gguf.find("per_layer_token_embd.weight")) {
+            ple_embd = *pe;
+            if (opt.verbose) {
+                fprintf(stderr, "smol: Qwen4 Engram/PLE table on SSD (%.2f GiB, 0 MiB wired RAM)\n",
+                        (double) pe->nbytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+        if (const auto * ps = gguf.find("per_layer_token_embd.scale")) {
+            float sc = 1.0f;
+            if (pread(gguf.fd_cached, &sc, sizeof(float), (off_t) ps->file_off) == sizeof(float)) ple_scale = sc;
+        }
+
+        // Collect resident tensors into a single page-aligned Metal buffer
+        std::vector<TensorInfo *> res_list;
+        size_t res_bytes = 0;
+        auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false) -> bool {
+            const auto * ti = gguf.find(name);
+            if (!ti) {
+                if (req) { err = "missing required GGUF tensor: " + name; return false; }
+                return true;
+            }
+            dst = *ti;
+            dst.resident = true;
+            dst.buf_off = (res_bytes + 255u) & ~255u;
+            res_bytes = dst.buf_off + dst.nbytes;
+            res_list.push_back(&dst);
+            return true;
+        };
+
+        if (!want_res("hc_head_norm.weight", hc_head_norm, true)) return false;
+        if (!want_res("hc_head_down.weight", hc_head_down, true)) return false;
+        if (!want_res("hc_head_up.weight",   hc_head_up,   true)) return false;
+        if (!want_res("output.weight",       output,       false)) return false;
+        if (!output.ok()) {
+            // Tied embeddings: load token_embd as resident output head
+            if (!want_res("token_embd.weight", output, true)) return false;
+        }
+
+        L.resize(hp.n_layer);
+        std::vector<ExpertLayerDesc> exp_descs(hp.n_layer);
+
+        for (int il = 0; il < hp.n_layer; ++il) {
+            auto & l = L[il];
+            l.is_recr = hp.is_recr[il];
+            l.is_ple  = (il == hp.ple_layer);
+            const std::string p = "blk." + std::to_string(il) + ".";
+
+            want_res(p + "hc_attn_norm.weight",        l.hc_attn_norm, true);
+            want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true);
+            want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false);
+            if (!l.hc_attn_down_inject.ok()) {
+                want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true);
+                want_res(p + "hc_attn_inject.weight",  l.hc_attn_inject, true);
+            }
+            want_res(p + "hc_ffn_norm.weight",         l.hc_ffn_norm, true);
+            want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true);
+            want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false);
+            if (!l.hc_ffn_down_inject.ok()) {
+                want_res(p + "hc_ffn_down.weight",     l.hc_ffn_down, true);
+                want_res(p + "hc_ffn_inject.weight",   l.hc_ffn_inject, true);
+            }
+
+            if (l.is_recr) {
+                want_res(p + "attn_qkv_gate.weight",      l.wqkv_z, false);
+                if (!l.wqkv_z.ok()) {
+                    want_res(p + "attn_qkv.weight",       l.wqkv, true);
+                    want_res(p + "attn_gate.weight",      l.wqkv_gate, true);
+                }
+                want_res(p + "ssm_conv1d.weight",         l.ssm_conv1d, true);
+                want_res(p + "ssm_dt.bias",               l.ssm_dt, true);
+                want_res(p + "ssm_a",                     l.ssm_a, true);
+                want_res(p + "ssm_beta_alpha_cat.weight", l.ssm_beta_alpha_cat, false);
+                if (!l.ssm_beta_alpha_cat.ok()) {
+                    want_res(p + "ssm_beta.weight",       l.ssm_beta, true);
+                    want_res(p + "ssm_alpha.weight",      l.ssm_alpha, true);
+                }
+                want_res(p + "ssm_norm.weight",           l.ssm_norm, true);
+                want_res(p + "ssm_out.weight",            l.ssm_out, true);
+            } else {
+                want_res(p + "attn_q.weight",             l.wq, true);
+                want_res(p + "attn_k.weight",             l.wk, true);
+                want_res(p + "attn_v.weight",             l.wv, true);
+                want_res(p + "attn_output.weight",        l.wo, true);
+                want_res(p + "attn_q_norm.weight",        l.attn_q_norm, true);
+                want_res(p + "attn_k_norm.weight",        l.attn_k_norm, true);
+            }
+
+            if (l.is_ple) {
+                want_res(p + "ple_key.weight",        l.ple_key, true);
+                want_res(p + "ple_value.weight",      l.ple_value, true);
+                want_res(p + "ple_norm_key.weight",   l.ple_norm_key, true);
+                want_res(p + "ple_norm_query.weight", l.ple_norm_query, true);
+                want_res(p + "ple_norm_conv.weight",  l.ple_norm_conv, true);
+                want_res(p + "ple_conv1d.weight",     l.ple_conv1d, true);
+            }
+
+            want_res(p + "ffn_gate_inp.weight",       l.ffn_gate_inp, false);
+            want_res(p + "ffn_gate_inp_shexp.weight", l.ffn_gate_inp_shexp, false);
+            want_res(p + "ffn_gate_shexp.weight",     l.ffn_gate_shexp, false);
+            want_res(p + "ffn_up_shexp.weight",       l.ffn_up_shexp, false);
+            want_res(p + "ffn_down_shexp.weight",     l.ffn_down_shexp, false);
+            l.has_shexp = l.ffn_up_shexp.ok() && l.ffn_gate_shexp.ok() && l.ffn_down_shexp.ok();
+
+            // SSD-streamed MoE expert tensors (never pinned in resident buffer!)
+            const auto * t_gu = gguf.find(p + "ffn_gate_up_exps.weight");
+            const auto * t_g  = gguf.find(p + "ffn_gate_exps.weight");
+            const auto * t_u  = gguf.find(p + "ffn_up_exps.weight");
+            const auto * t_dn = gguf.find(p + "ffn_down_exps.weight");
+            if (t_dn && (t_gu || (t_g && t_u))) {
+                auto & ed = exp_descs[il];
+                ed.dn_type  = t_dn->type;
+                ed.dn_bytes = t_dn->nbytes / (size_t) hp.n_expert;
+                ed.dn_off   = t_dn->file_off;
+                if (t_gu) {
+                    ed.gu_type  = t_gu->type;
+                    ed.gu_bytes = t_gu->nbytes / (size_t) hp.n_expert;
+                    ed.gu_off   = t_gu->file_off;
+                } else {
+                    ed.gu_type  = t_g->type;
+                    ed.gu_bytes = t_g->nbytes / (size_t) hp.n_expert;
+                    ed.gu_off   = t_g->file_off;
+                    ed.up_bytes = t_u->nbytes / (size_t) hp.n_expert;
+                    ed.up_off   = t_u->file_off;
+                }
+            }
+        }
+
+        // Load all resident weights into Metal buffer via IOPool
+        res = rt.buf_vm(res_bytes, true);
+        if (!res) { err = "failed to allocate resident weights buffer"; return false; }
+        std::vector<IOPool::Job> rjobs;
+        rjobs.reserve(res_list.size());
+        for (const auto * ti : res_list) {
+            rjobs.push_back({gguf.fd_nocache, ti->file_off, ti->nbytes, (uint8_t *) res.contents + ti->buf_off, nullptr});
+        }
+        if (!io.run_all(rjobs)) { err = "failed reading resident weights from GGUF"; return false; }
+        if (opt.verbose) {
+            fprintf(stderr, "smol: Qwen4 resident weights %.1f MiB (%zu tensors)\n",
+                    (double) res_bytes / 1048576.0, res_list.size());
+        }
+
+        // 4. Initialize generalized RAM+SSD ExpertCache
+        if (!ecache.init(rt, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+
+        // 5. Allocate DeltaNet recurrent states & Q8_0 KV caches
+        const int conv_ch = 2 * hp.ssm_n_group * hp.ssm_d_state + hp.ssm_dt_rank * hp.ssm_d_state;
+        gdn_conv_st.resize(hp.n_layer, nil);
+        gdn_ssm_st.resize(hp.n_layer, nil);
+        kc.resize(hp.n_layer, nil); vc.resize(hp.n_layer, nil);
+        ks.resize(hp.n_layer, nil); vs.resize(hp.n_layer, nil);
+
+        size_t kv_tot = 0, ssm_tot = 0;
+        const int kvw = hp.n_head_kv * hp.head_dim;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                const size_t cb = (size_t) conv_ch * (size_t) std::max(1, hp.ssm_d_conv - 1) * sizeof(float);
+                const size_t sb = (size_t) hp.ssm_dt_rank * (size_t) hp.ssm_d_state * (size_t) hp.ssm_d_state * sizeof(float);
+                gdn_conv_st[il] = rt.buf(cb);
+                gdn_ssm_st[il]  = rt.buf(sb);
+                ssm_tot += cb + sb;
+            } else {
+                const size_t qb = (size_t) opt.n_ctx * (size_t) kvw;
+                const size_t sb = (size_t) opt.n_ctx * (size_t) (kvw / 32) * 2;
+                kc[il] = rt.buf_vm(qb, false);
+                vc[il] = rt.buf_vm(qb, false);
+                ks[il] = rt.buf_vm(sb, false);
+                vs[il] = rt.buf_vm(sb, false);
+                kv_tot += 2 * (qb + sb);
+            }
+        }
+        if (hp.ple_layer >= 0 && hp.ple_conv_kernel > 1) {
+            const size_t pb = (size_t) hp.hc * hp.n_embd * (size_t) (hp.ple_conv_kernel - 1) * (size_t) hp.ple_ngram_size * sizeof(float);
+            ple_conv_st = rt.buf(pb);
+        }
+        if (opt.verbose) {
+            fprintf(stderr, "smol: Qwen4 states: DeltaNet %.1f MiB (fixed) + QSA Q8_0 KV %.1f MiB (n_ctx=%d)\n",
+                    ssm_tot / 1048576.0, kv_tot / 1048576.0, opt.n_ctx);
+        }
+
+        // 6. Allocate scratch buffers for ubatch UB
+        auto fbuf = [&](size_t n) { return rt.buf(n * sizeof(float)); };
+        const size_t hc_dim = (size_t) hp.hc * hp.n_embd;
+        b_res_hc   = fbuf((size_t) UB * hc_dim);
+        b_xn       = fbuf((size_t) UB * hc_dim);
+        b_cur      = fbuf((size_t) UB * hp.n_embd);
+        b_lo       = fbuf((size_t) UB * (hp.hc_low_rank + hp.hc));
+        b_gate     = fbuf((size_t) UB * hc_dim);
+        b_inj      = fbuf((size_t) UB * hp.hc);
+        b_qkv      = fbuf((size_t) UB * (conv_ch + hp.ssm_d_inner));
+        b_z        = fbuf((size_t) UB * hp.ssm_d_inner);
+        b_conv     = fbuf((size_t) UB * conv_ch);
+        b_beta     = fbuf((size_t) UB * hp.ssm_dt_rank * 2);
+        b_alpha    = fbuf((size_t) UB * hp.ssm_dt_rank);
+        b_attn_out = fbuf((size_t) UB * std::max(hp.ssm_d_inner, hp.n_head * hp.head_dim));
+        b_q        = fbuf((size_t) UB * hp.n_head * hp.head_dim * 2);
+        b_q_gate   = fbuf((size_t) UB * hp.n_head * hp.head_dim);
+        b_k        = fbuf((size_t) UB * kvw);
+        b_v        = fbuf((size_t) UB * kvw);
+        if (hp.ple_layer >= 0) {
+            b_ple_emb = fbuf((size_t) UB * hp.ple_n_heads * hp.ple_head_dim);
+            b_ple_k   = fbuf((size_t) UB * hc_dim);
+            b_ple_v   = fbuf((size_t) UB * hp.n_embd);
+            b_ple_kn  = fbuf((size_t) UB * hc_dim);
+            b_ple_qn  = fbuf((size_t) UB * hc_dim);
+            b_ple_g   = fbuf((size_t) UB * hc_dim);
+            b_ple_n   = fbuf((size_t) UB * hc_dim);
+        }
+        b_router  = fbuf((size_t) UB * hp.n_expert);
+        b_shexp_g = fbuf((size_t) UB * hp.n_ff_shexp);
+        b_shexp_u = fbuf((size_t) UB * hp.n_ff_shexp);
+        b_shexp_h = fbuf((size_t) UB * hp.n_ff_shexp);
+        b_shexp_o = fbuf((size_t) UB * hp.n_embd);
+        b_shexp_s = fbuf((size_t) UB);
+        b_xg      = fbuf((size_t) UB * hp.n_expert_used * hp.n_embd);
+        b_gu      = fbuf((size_t) UB * hp.n_expert_used * 2 * hp.n_ff_exp);
+        b_up      = fbuf((size_t) UB * hp.n_expert_used * hp.n_ff_exp);
+        b_h       = fbuf((size_t) UB * hp.n_expert_used * hp.n_ff_exp);
+        b_y       = fbuf((size_t) UB * hp.n_expert_used * hp.n_embd);
+        b_moe     = fbuf((size_t) UB * hp.n_embd);
+        b_wts     = fbuf((size_t) UB * hp.n_expert_used);
+        b_rows    = rt.buf((size_t) UB * hp.n_expert_used * sizeof(int32_t));
+        b_logits  = fbuf((size_t) hp.n_vocab_pad);
+
+        reset();
+        return true;
+    }
+
+    void reset() override {
+        n_past = 0;
+        tok_history.clear();
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (gdn_conv_st[il]) memset(gdn_conv_st[il].contents, 0, gdn_conv_st[il].length);
+            if (gdn_ssm_st[il])  memset(gdn_ssm_st[il].contents,  0, gdn_ssm_st[il].length);
+        }
+        if (ple_conv_st) memset(ple_conv_st.contents, 0, ple_conv_st.length);
+    }
+
+    void save_state(StateSnapshot & out) const override {
+        out.arch = "qwen4exp";
+        out.n_past = n_past;
+        size_t tot = sizeof(uint32_t) + tok_history.size() * sizeof(int32_t);
+        const int kvw = hp.n_head_kv * hp.head_dim;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                tot += gdn_conv_st[il].length + gdn_ssm_st[il].length;
+            } else {
+                const size_t qb = (size_t) n_past * (size_t) kvw;
+                const size_t sb = (size_t) n_past * (size_t) (kvw / 32) * 2;
+                tot += 2 * (qb + sb);
+            }
+        }
+        if (ple_conv_st) tot += ple_conv_st.length;
+        out.payload.resize(tot);
+        uint8_t * dst = out.payload.data();
+        const uint32_t hsz = (uint32_t) tok_history.size();
+        memcpy(dst, &hsz, sizeof(hsz)); dst += sizeof(hsz);
+        if (hsz > 0) { memcpy(dst, tok_history.data(), hsz * sizeof(int32_t)); dst += hsz * sizeof(int32_t); }
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                memcpy(dst, gdn_conv_st[il].contents, gdn_conv_st[il].length); dst += gdn_conv_st[il].length;
+                memcpy(dst, gdn_ssm_st[il].contents,  gdn_ssm_st[il].length);  dst += gdn_ssm_st[il].length;
+            } else if (n_past > 0) {
+                const size_t qb = (size_t) n_past * (size_t) kvw;
+                const size_t sb = (size_t) n_past * (size_t) (kvw / 32) * 2;
+                memcpy(dst, kc[il].contents, qb); dst += qb;
+                memcpy(dst, vc[il].contents, qb); dst += qb;
+                memcpy(dst, ks[il].contents, sb); dst += sb;
+                memcpy(dst, vs[il].contents, sb); dst += sb;
+            }
+        }
+        if (ple_conv_st) { memcpy(dst, ple_conv_st.contents, ple_conv_st.length); }
+    }
+
+    void restore_state(const StateSnapshot & in) override {
+        if (in.arch != "qwen4exp" || in.payload.size() < sizeof(uint32_t)) return;
+        n_past = in.n_past;
+        const uint8_t * src = in.payload.data();
+        uint32_t hsz = 0;
+        memcpy(&hsz, src, sizeof(hsz)); src += sizeof(hsz);
+        tok_history.resize(hsz);
+        if (hsz > 0) { memcpy(tok_history.data(), src, hsz * sizeof(int32_t)); src += hsz * sizeof(int32_t); }
+        const int kvw = hp.n_head_kv * hp.head_dim;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                memcpy(gdn_conv_st[il].contents, src, gdn_conv_st[il].length); src += gdn_conv_st[il].length;
+                memcpy(gdn_ssm_st[il].contents,  src, gdn_ssm_st[il].length);  src += gdn_ssm_st[il].length;
+            } else if (n_past > 0) {
+                const size_t qb = (size_t) n_past * (size_t) kvw;
+                const size_t sb = (size_t) n_past * (size_t) (kvw / 32) * 2;
+                memcpy(kc[il].contents, src, qb); src += qb;
+                memcpy(vc[il].contents, src, qb); src += qb;
+                memcpy(ks[il].contents, src, sb); src += sb;
+                memcpy(vs[il].contents, src, sb); src += sb;
+            }
+        }
+        if (ple_conv_st) { memcpy(ple_conv_st.contents, src, ple_conv_st.length); }
+    }
+
+    // Standard ggml Metal mat-vec / mat-mat projection (T rows of in_buf @ W^T -> out_buf)
+    void proj(id<MTLComputeCommandEncoder> enc, const TensorInfo & w,
+              id<MTLBuffer> in_buf, size_t in_off, int T,
+              id<MTLBuffer> out_buf, size_t out_off) {
+        const char * kname = MetalRuntime::ggml_mv_name(w.type);
+        if (!kname) {
+            fprintf(stderr, "smol: unsupported tensor type %s for %s\n", ggml_type_name(w.type), w.name.c_str());
+            abort();
+        }
+        struct {
+            int32_t ne00, ne01, ne02;
+            uint64_t nb00, nb01, nb02, nb03;
+            int32_t ne10, ne11, ne12;
+            uint64_t nb10, nb11, nb12, nb13;
+            int32_t ne0, ne1, r2, r3;
+        } a = {
+            (int32_t) w.ne[0], (int32_t) w.ne[1], 1,
+            ggml_type_size(w.type), w.row_bytes, w.nbytes, w.nbytes,
+            (int32_t) w.ne[0], T, 1,
+            4, (uint64_t) w.ne[0] * 4, (uint64_t) w.ne[0] * T * 4, (uint64_t) w.ne[0] * T * 4,
+            (int32_t) w.ne[1], T, 1, 1
+        };
+        [enc setComputePipelineState:rt.pipe(kname)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:res offset:w.buf_off atIndex:1];
+        [enc setBuffer:in_buf offset:in_off atIndex:2];
+        [enc setBuffer:out_buf offset:out_off atIndex:3];
+        const int nr0 = (w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16 || w.type == GGML_TYPE_BF16) ? 4 : 4;
+        [enc dispatchThreadgroups:MTLSizeMake((w.ne[1] + nr0 - 1) / nr0, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        st.n_disp++;
+    }
+
+    // Compute Qwen4 Layer-2 Engram/PLE n-gram hash rows and lazy-read from SSD
+    void load_ple_rows(const int32_t * tokens, int T) {
+        if (hp.ple_layer < 0 || !ple_embd.ok()) return;
+        const int n_gram   = hp.ple_ngram_size;
+        const int n_heads  = hp.ple_n_heads;
+        const int per_gram = hp.ple_heads_per;
+        const int eos      = hp.ple_eos_id;
+        std::vector<int32_t> row_ids((size_t) T * (size_t) n_heads, 0);
+
+        for (int i = 0; i < T; ++i) {
+            std::vector<int64_t> ctx(n_gram, eos);
+            ctx[0] = tokens[i];
+            bool cut = false;
+            const int global_p = n_past + i;
+            for (int s = 1; s < n_gram; ++s) {
+                const int prev_p = global_p - s;
+                const int32_t t = (cut || prev_p < 0) ? -1
+                                : (prev_p < n_past ? tok_history[prev_p] : tokens[prev_p - n_past]);
+                cut = cut || (t < 0) || (t == eos);
+                ctx[s] = cut ? eos : t;
+            }
+            for (int n = 2; n <= n_gram; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * hp.ple_multipliers[0];
+                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * hp.ple_multipliers[j];
+                const int base = (n - 2) * per_gram;
+                for (int g = 0; g < per_gram; ++g) {
+                    const int h = base + g;
+                    row_ids[(size_t) i * n_heads + h] =
+                        (int32_t) (mixed % hp.ple_head_vocabs[h] + hp.ple_head_offsets[h]);
+                }
+            }
+        }
+        gguf.read_rows_f32(ple_embd, row_ids.data(), (int) row_ids.size(),
+                           (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes);
+        st.ple_reads += row_ids.size();
+    }
+
+    const float * eval_ubatch(const int32_t * tokens, int T, bool want_logits) {
+        const double t0 = now_s();
+        const int hc_dim = hp.hc * hp.n_embd;
+
+        // 1. Lazy-read token embeddings from SSD and replicate across hc streams
+        std::vector<float> emb_tmp((size_t) T * hp.n_embd);
+        gguf.read_rows_f32(tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read);
+        float * r_hc = (float *) b_res_hc.contents;
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < hp.hc; ++c) {
+                memcpy(r_hc + ((size_t) t * hp.hc + c) * hp.n_embd,
+                       emb_tmp.data() + (size_t) t * hp.n_embd,
+                       (size_t) hp.n_embd * sizeof(float));
+            }
+        }
+        // Lazy-read Layer-2 Engram/PLE rows from SSD (0 MiB wired RAM!)
+        load_ple_rows(tokens, T);
+
+        auto bar = [&](id<MTLComputeCommandEncoder> e) {
+            if (rt.use_concurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        auto new_enc = [&](id<MTLCommandBuffer> cb) {
+            return rt.use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                     : [cb computeCommandEncoder];
+        };
+
+        auto run_hc_mix = [&](id<MTLComputeCommandEncoder> enc,
+                              const TensorInfo & wn, const TensorInfo & wd, const TensorInfo & wu,
+                              const TensorInfo & wi, const TensorInfo & wdi) {
+            struct { int32_t n, nrows; float eps; int32_t w_rows; } na = {hp.n_embd, T * hp.hc, hp.rms_eps, hp.hc};
+            [enc setComputePipelineState:rt.pipe("smol_rmsnorm")];
+            [enc setBytes:&na length:sizeof(na) atIndex:0];
+            [enc setBuffer:b_res_hc offset:0 atIndex:1];
+            [enc setBuffer:res offset:wn.buf_off atIndex:2];
+            [enc setBuffer:b_xn offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T * hp.hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(enc);
+
+            if (wdi.ok()) {
+                proj(enc, wdi, b_xn, 0, T, b_lo, 0);
+            } else {
+                proj(enc, wd, b_xn, 0, T, b_lo, 0);
+                if (wi.ok()) proj(enc, wi, b_xn, 0, T, b_inj, 0);
+            }
+            bar(enc);
+
+            const float inv_hc = 1.0f / (float) hp.hc;
+            struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.hc_low_rank, inv_hc, 0, 0};
+            [enc setComputePipelineState:rt.pipe("smol_scale_inplace")];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+            [enc setBuffer:b_lo offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(enc);
+            [enc setComputePipelineState:rt.pipe("smol_silu_inplace")];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+            [enc setBuffer:b_lo offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(enc);
+
+            proj(enc, wu, b_lo, 0, T, b_gate, 0);
+            bar(enc);
+
+            struct { int32_t n_embd, hc, T; } hca = {hp.n_embd, hp.hc, T};
+            [enc setComputePipelineState:rt.pipe("q4_hc_pre_mix")];
+            [enc setBytes:&hca length:sizeof(hca) atIndex:0];
+            [enc setBuffer:b_xn offset:0 atIndex:1];
+            [enc setBuffer:b_gate offset:0 atIndex:2];
+            [enc setBuffer:b_cur offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(hp.n_embd, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(enc);
+        };
+
+        auto run_hc_combine = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> block_out) {
+            struct { int32_t n_embd, hc, T; } hca = {hp.n_embd, hp.hc, T};
+            [enc setComputePipelineState:rt.pipe("q4_hc_post_combine")];
+            [enc setBytes:&hca length:sizeof(hca) atIndex:0];
+            [enc setBuffer:b_res_hc offset:0 atIndex:1];
+            [enc setBuffer:block_out offset:0 atIndex:2];
+            [enc setBuffer:b_inj offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(hp.n_embd, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(enc);
+        };
+
+        // 2. Execute all 40 decoder layers
+        for (int il = 0; il < hp.n_layer; ++il) {
+            const auto & l = L[il];
+            id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = new_enc(cb);
+
+            // Optional Layer-2 Engram / PLE fold
+            if (l.is_ple && ple_embd.ok()) {
+                proj(enc, l.ple_key,   b_ple_emb, 0, T, b_ple_k, 0);
+                proj(enc, l.ple_value, b_ple_emb, 0, T, b_ple_v, 0);
+                bar(enc);
+                struct { int32_t n, nrows; float eps; int32_t w_rows; } na = {hp.n_embd, T * hp.hc, hp.rms_eps, hp.hc};
+                [enc setComputePipelineState:rt.pipe("smol_rmsnorm")];
+                [enc setBytes:&na length:sizeof(na) atIndex:0];
+                [enc setBuffer:b_ple_k offset:0 atIndex:1]; [enc setBuffer:res offset:l.ple_norm_key.buf_off atIndex:2]; [enc setBuffer:b_ple_kn offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T * hp.hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setBuffer:b_res_hc offset:0 atIndex:1]; [enc setBuffer:res offset:l.ple_norm_query.buf_off atIndex:2]; [enc setBuffer:b_ple_qn offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T * hp.hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+                struct { int32_t n_embd, hc, T; float eps; } pa = {hp.n_embd, hp.hc, T, hp.rms_eps};
+                [enc setComputePipelineState:rt.pipe("q4_ple_gate_value")];
+                [enc setBytes:&pa length:sizeof(pa) atIndex:0];
+                [enc setBuffer:b_ple_kn offset:0 atIndex:1]; [enc setBuffer:b_ple_qn offset:0 atIndex:2];
+                [enc setBuffer:b_ple_v offset:0 atIndex:3];  [enc setBuffer:b_ple_g offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(hp.hc, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+                [enc setComputePipelineState:rt.pipe("smol_rmsnorm")];
+                [enc setBytes:&na length:sizeof(na) atIndex:0];
+                [enc setBuffer:b_ple_g offset:0 atIndex:1]; [enc setBuffer:res offset:l.ple_norm_conv.buf_off atIndex:2]; [enc setBuffer:b_ple_n offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T * hp.hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+                struct { int32_t hc_dim, K, dil, T; } pca = {hc_dim, hp.ple_conv_kernel, hp.ple_ngram_size, T};
+                [enc setComputePipelineState:rt.pipe("q4_ple_dilated_conv_add")];
+                [enc setBytes:&pca length:sizeof(pca) atIndex:0];
+                [enc setBuffer:b_ple_n offset:0 atIndex:1]; [enc setBuffer:b_ple_g offset:0 atIndex:2];
+                [enc setBuffer:res offset:l.ple_conv1d.buf_off atIndex:3]; [enc setBuffer:ple_conv_st offset:0 atIndex:4];
+                [enc setBuffer:b_res_hc offset:0 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(hc_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+            }
+
+            // Attention / Gated DeltaNet block
+            run_hc_mix(enc, l.hc_attn_norm, l.hc_attn_down, l.hc_attn_up, l.hc_attn_inject, l.hc_attn_down_inject);
+            if (l.is_recr) {
+                const int conv_ch = 2 * hp.ssm_n_group * hp.ssm_d_state + hp.ssm_dt_rank * hp.ssm_d_state;
+                if (l.wqkv_z.ok()) {
+                    proj(enc, l.wqkv_z, b_cur, 0, T, b_qkv, 0);
+                } else {
+                    proj(enc, l.wqkv, b_cur, 0, T, b_qkv, 0);
+                    proj(enc, l.wqkv_gate, b_cur, 0, T, b_z, 0);
+                }
+                if (l.ssm_beta_alpha_cat.ok()) {
+                    proj(enc, l.ssm_beta_alpha_cat, b_cur, 0, T, b_beta, 0);
+                } else {
+                    proj(enc, l.ssm_beta, b_cur, 0, T, b_beta, 0);
+                    proj(enc, l.ssm_alpha, b_cur, 0, T, b_alpha, 0);
+                }
+                bar(enc);
+                struct { int32_t C, K, T; } ca = {conv_ch, hp.ssm_d_conv, T};
+                [enc setComputePipelineState:rt.pipe("q4_gdn_conv_silu")];
+                [enc setBytes:&ca length:sizeof(ca) atIndex:0];
+                [enc setBuffer:b_qkv offset:0 atIndex:1]; [enc setBuffer:res offset:l.ssm_conv1d.buf_off atIndex:2];
+                [enc setBuffer:gdn_conv_st[il] offset:0 atIndex:3]; [enc setBuffer:b_conv offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(conv_ch, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+                struct { int32_t nk, nv, D, conv_ch, T; float eps; } ga = {
+                    hp.ssm_n_group, hp.ssm_dt_rank, hp.ssm_d_state, conv_ch, T, hp.rms_eps
+                };
+                [enc setComputePipelineState:rt.pipe("q4_gdn_recurrence")];
+                [enc setBytes:&ga length:sizeof(ga) atIndex:0];
+                [enc setBuffer:b_conv offset:0 atIndex:1]; [enc setBuffer:b_beta offset:0 atIndex:2];
+                [enc setBuffer:b_alpha offset:0 atIndex:3]; [enc setBuffer:res offset:l.ssm_dt.buf_off atIndex:4];
+                [enc setBuffer:res offset:l.ssm_a.buf_off atIndex:5]; [enc setBuffer:gdn_ssm_st[il] offset:0 atIndex:6];
+                [enc setBuffer:b_attn_out offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(hp.ssm_dt_rank, 1, 1) threadsPerThreadgroup:MTLSizeMake(hp.ssm_d_state, 1, 1)];
+                bar(enc);
+                struct { int32_t D, nrows; float eps; } nga = {hp.ssm_d_state, T * hp.ssm_dt_rank, hp.rms_eps};
+                [enc setComputePipelineState:rt.pipe("q4_gdn_norm_gate")];
+                [enc setBytes:&nga length:sizeof(nga) atIndex:0];
+                [enc setBuffer:b_attn_out offset:0 atIndex:1]; [enc setBuffer:res offset:l.ssm_norm.buf_off atIndex:2];
+                [enc setBuffer:b_z offset:0 atIndex:3]; [enc setBuffer:b_attn_out offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T * hp.ssm_dt_rank, 1, 1) threadsPerThreadgroup:MTLSizeMake(hp.ssm_d_state, 1, 1)];
+                bar(enc);
+                proj(enc, l.ssm_out, b_attn_out, 0, T, b_cur, 0);
+                bar(enc);
+            } else {
+                proj(enc, l.wq, b_cur, 0, T, b_q, 0);
+                proj(enc, l.wk, b_cur, 0, T, b_k, 0);
+                proj(enc, l.wv, b_cur, 0, T, b_v, 0);
+                bar(enc);
+                struct { int32_t nh, nkv, D, rdim, pos0, T; float rbase, eps; } qa = {
+                    hp.n_head, hp.n_head_kv, hp.head_dim, hp.rope_dim, n_past, T, hp.rope_base, hp.rms_eps
+                };
+                [enc setComputePipelineState:rt.pipe("q4_qsa_prep_q")];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:0];
+                [enc setBuffer:b_q offset:0 atIndex:1]; [enc setBuffer:res offset:l.attn_q_norm.buf_off atIndex:2];
+                [enc setBuffer:b_attn_out offset:0 atIndex:3]; [enc setBuffer:b_q_gate offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(hp.n_head, T, 1) threadsPerThreadgroup:MTLSizeMake(hp.head_dim, 1, 1)];
+                [enc setComputePipelineState:rt.pipe("q4_qsa_prep_kv_q8")];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:res offset:l.attn_k_norm.buf_off atIndex:3];
+                [enc setBuffer:kc[il] offset:0 atIndex:4]; [enc setBuffer:vc[il] offset:0 atIndex:5];
+                [enc setBuffer:ks[il] offset:0 atIndex:6]; [enc setBuffer:vs[il] offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(hp.n_head_kv, T, 1) threadsPerThreadgroup:MTLSizeMake(hp.head_dim, 1, 1)];
+                bar(enc);
+                struct { int32_t nh, nkv, D, pos0, T; float scale; } aa = {
+                    hp.n_head, hp.n_head_kv, hp.head_dim, n_past, T, 1.0f / sqrtf((float) hp.head_dim)
+                };
+                [enc setComputePipelineState:rt.pipe("q4_qsa_attn_q8")];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:0];
+                [enc setBuffer:b_attn_out offset:0 atIndex:1];
+                [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
+                [enc setBuffer:ks[il] offset:0 atIndex:4]; [enc setBuffer:vs[il] offset:0 atIndex:5];
+                [enc setBuffer:b_q_gate offset:0 atIndex:6]; [enc setBuffer:b_q offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(hp.n_head, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                bar(enc);
+                proj(enc, l.wo, b_q, 0, T, b_cur, 0);
+                bar(enc);
+            }
+            run_hc_combine(enc, b_cur);
+
+            // MoE + Shared Expert block
+            run_hc_mix(enc, l.hc_ffn_norm, l.hc_ffn_down, l.hc_ffn_up, l.hc_ffn_inject, l.hc_ffn_down_inject);
+            if (l.ffn_gate_inp.ok()) proj(enc, l.ffn_gate_inp, b_cur, 0, T, b_router, 0);
+            if (l.has_shexp) {
+                proj(enc, l.ffn_gate_shexp, b_cur, 0, T, b_shexp_g, 0);
+                proj(enc, l.ffn_up_shexp,   b_cur, 0, T, b_shexp_u, 0);
+                proj(enc, l.ffn_gate_inp_shexp, b_cur, 0, T, b_shexp_s, 0);
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            st.n_cb++;
+
+            // CPU top-8 softmax routing + SSD ExpertCache fetch (MTLIO->MTLSharedEvent!)
+            if (l.ffn_gate_inp.ok()) {
+                const float * r_all = (const float *) b_router.contents;
+                float * wts_p = (float *) b_wts.contents;
+                int32_t * rows_p = (int32_t *) b_rows.contents;
+                std::vector<std::vector<int>> by(hp.n_expert);
+                for (int t = 0; t < T; ++t) {
+                    const float * lg = r_all + (size_t) t * hp.n_expert;
+                    int ord[256];
+                    std::iota(ord, ord + hp.n_expert, 0);
+                    std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert,
+                                      [&](int a, int b) { return lg[a] > lg[b]; });
+                    float mx = lg[ord[0]], sum = 0.0f, p[16];
+                    for (int k = 0; k < hp.n_expert_used; ++k) { p[k] = expf(lg[ord[k]] - mx); sum += p[k]; }
+                    const float inv = hp.exp_w_scale / (sum + 1e-20f);
+                    for (int k = 0; k < hp.n_expert_used; ++k) {
+                        wts_p[t * hp.n_expert_used + k] = p[k] * inv;
+                        by[ord[k]].push_back(t * hp.n_expert_used + k);
+                    }
+                }
+                std::vector<int> uniq;
+                std::vector<int> start(hp.n_expert, 0);
+                int r_tot = 0;
+                for (int x = 0; x < hp.n_expert; ++x) {
+                    if (!by[x].empty()) {
+                        uniq.push_back(x);
+                        start[x] = r_tot;
+                        for (int idx : by[x]) rows_p[idx] = r_tot++;
+                    }
+                }
+                std::vector<int32_t> slots(uniq.size());
+                uint64_t io_ev = 0;
+                id<MTLIOCommandBuffer> io_cb = nil;
+                ecache.fetch(rt, io, gguf.fd_nocache, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
+
+                // Gather token activations for each routed expert row into b_xg
+                const float * cur_f = (const float *) b_cur.contents;
+                float * xg_f = (float *) b_xg.contents;
+                for (int x : uniq) {
+                    int r_cur = start[x];
+                    for (int idx : by[x]) {
+                        const int t = idx / hp.n_expert_used;
+                        memcpy(xg_f + (size_t) r_cur * hp.n_embd, cur_f + (size_t) t * hp.n_embd, (size_t) hp.n_embd * sizeof(float));
+                        ++r_cur;
+                    }
+                }
+
+                // Execute routed experts on GPU (using SSD-streamed ExpertCache banks) + shared expert
+                const auto & ed = ecache.layers[il];
+                const auto & gr = ecache.groups[ed.group];
+                auto proj_bank = [&](id<MTLComputeCommandEncoder> e2, ggml_type wt, int ne00, int ne01,
+                                     id<MTLBuffer> wbank, size_t woff, id<MTLBuffer> inb, size_t inoff,
+                                     int ne, id<MTLBuffer> outb, size_t outoff) {
+                    const char * kn = MetalRuntime::ggml_mv_name(wt);
+                    if (!kn) return;
+                    const size_t rb = ggml_row_size(wt, ne00);
+                    struct {
+                        int32_t ne00, ne01, ne02;
+                        uint64_t nb00, nb01, nb02, nb03;
+                        int32_t ne10, ne11, ne12;
+                        uint64_t nb10, nb11, nb12, nb13;
+                        int32_t ne0, ne1, r2, r3;
+                    } a = {
+                        ne00, ne01, 1, ggml_type_size(wt), rb, rb * (size_t) ne01, rb * (size_t) ne01,
+                        ne00, ne, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * ne * 4, (uint64_t) ne00 * ne * 4,
+                        ne01, ne, 1, 1
+                    };
+                    [e2 setComputePipelineState:rt.pipe(kn)];
+                    [e2 setBytes:&a length:sizeof(a) atIndex:0];
+                    [e2 setBuffer:wbank offset:woff atIndex:1];
+                    [e2 setBuffer:inb offset:inoff atIndex:2];
+                    [e2 setBuffer:outb offset:outoff atIndex:3];
+                    [e2 dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, ne, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    st.n_disp++;
+                };
+
+                id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
+                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
+                id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
+                for (size_t i = 0; i < uniq.size(); ++i) {
+                    const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                    const size_t sl = (size_t) slots[i];
+                    if (gr.split_gu) {
+                        proj_bank(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes,
+                                  b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_gu, (size_t) r0 * hp.n_ff_exp * 4);
+                        proj_bank(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, sl * gr.up_bytes,
+                                  b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_up, (size_t) r0 * hp.n_ff_exp * 4);
+                    } else {
+                        proj_bank(enc2, gr.gu_type, hp.n_embd, 2 * hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes,
+                                  b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_gu, (size_t) r0 * 2 * hp.n_ff_exp * 4);
+                    }
+                }
+                bar(enc2);
+                if (gr.split_gu) {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {r_tot * hp.n_ff_exp, 0, 0, 0};
+                    [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc2 setBuffer:b_gu offset:0 atIndex:1];
+                    [enc2 setBuffer:b_up offset:0 atIndex:2];
+                    [enc2 setBuffer:b_h offset:0 atIndex:3];
+                    [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    // Fused gate_up layout: [gate(n_ff_exp) | up(n_ff_exp)] per row
+                    for (int rr = 0; rr < r_tot; ++rr) {
+                        struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_exp, 0, 0, 0};
+                        [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                        [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                        [enc2 setBuffer:b_gu offset:(size_t) rr * 2 * hp.n_ff_exp * 4 atIndex:1];
+                        [enc2 setBuffer:b_gu offset:((size_t) rr * 2 + 1) * hp.n_ff_exp * 4 atIndex:2];
+                        [enc2 setBuffer:b_h  offset:(size_t) rr * hp.n_ff_exp * 4 atIndex:3];
+                        [enc2 dispatchThreads:MTLSizeMake(hp.n_ff_exp, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+                bar(enc2);
+                for (size_t i = 0; i < uniq.size(); ++i) {
+                    const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                    proj_bank(enc2, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, (size_t) slots[i] * gr.dn_bytes,
+                              b_h, (size_t) r0 * hp.n_ff_exp * 4, ne, b_y, (size_t) r0 * hp.n_embd * 4);
+                }
+                if (l.has_shexp) {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.n_ff_shexp, 0, 0, 0};
+                    [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc2 setBuffer:b_shexp_g offset:0 atIndex:1];
+                    [enc2 setBuffer:b_shexp_u offset:0 atIndex:2];
+                    [enc2 setBuffer:b_shexp_h offset:0 atIndex:3];
+                    [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bar(enc2);
+                    proj(enc2, l.ffn_down_shexp, b_shexp_h, 0, T, b_shexp_o, 0);
+                }
+                struct { int32_t n_embd, topk, T, has_shexp; } mra = {hp.n_embd, hp.n_expert_used, T, l.has_shexp ? 1 : 0};
+                [enc2 setComputePipelineState:rt.pipe("smol_moe_reduce")];
+                [enc2 setBytes:&mra length:sizeof(mra) atIndex:0];
+                [enc2 setBuffer:b_y offset:0 atIndex:1];
+                [enc2 setBuffer:b_wts offset:0 atIndex:2];
+                [enc2 setBuffer:b_rows offset:0 atIndex:3];
+                [enc2 setBuffer:b_shexp_o offset:0 atIndex:4];
+                [enc2 setBuffer:b_shexp_s offset:0 atIndex:5];
+                [enc2 setBuffer:b_moe offset:0 atIndex:6];
+                [enc2 dispatchThreads:MTLSizeMake(hp.n_embd, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc2);
+                run_hc_combine(enc2, b_moe);
+                [enc2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                st.n_cb++;
+            }
+        }
+
+        // 3. Final HC head mixer + LM head logits for last token
+        if (want_logits) {
+            id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = new_enc(cb);
+            run_hc_mix(enc, hc_head_norm, hc_head_down, hc_head_up, TensorInfo{}, TensorInfo{});
+            proj(enc, output, b_cur, (size_t) (T - 1) * hp.n_embd * sizeof(float), 1, b_logits, 0);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            st.n_cb++;
+        }
+
+        tok_history.insert(tok_history.end(), tokens, tokens + T);
+        n_past += T;
+        st.tokens += (uint64_t) T;
+        st.t_total += now_s() - t0;
+        return want_logits ? (const float *) b_logits.contents : nullptr;
+    }
+
+    const float * eval(const int32_t * tokens, int n, bool want_logits) override {
+        const float * out = nullptr;
+        for (int off = 0; off < n; off += UB) {
+            const int chunk = std::min(UB, n - off);
+            out = eval_ubatch(tokens + off, chunk, want_logits && (off + chunk == n));
+        }
+        return out;
+    }
+
+    const float * eval_verify(const int32_t * tokens, int T) override {
+        return eval_ubatch(tokens, T, true);
+    }
+
+    void rollback(int n_keep) override {
+        if (n_keep < n_past) {
+            n_past = std::max(0, n_keep);
+            if ((int) tok_history.size() > n_past) tok_history.resize(n_past);
+        }
+    }
+};
+
+} // namespace
+
+std::unique_ptr<ArchBackend> create_qwen4exp_backend() {
+    return std::make_unique<Qwen4ExpBackend>();
+}
+
+} // namespace smol
