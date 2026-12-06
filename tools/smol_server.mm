@@ -1047,7 +1047,14 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             in.enable_thinking = req.enable_thinking;
             in.reasoning_format = req.separate_reasoning ? COMMON_REASONING_FORMAT_DEEPSEEK : COMMON_REASONING_FORMAT_NONE;
             if (!req.reasoning_effort.empty()) {
-                in.chat_template_kwargs["reasoning_effort"] = req.reasoning_effort;
+                std::string eff = req.reasoning_effort;
+                if (st.eng.arch_name() == "qwen4exp") {
+                    if (!req.enable_thinking || eff == "none" || eff == "off" || eff == "0.0") eff = "off";
+                    else if (eff == "minimal" || eff == "low") eff = "low";
+                    else if (eff == "max" || eff == "xhigh")   eff = "xhigh";
+                    else                                       eff = "high";
+                }
+                in.chat_template_kwargs["reasoning_effort"] = eff;
             }
 
             chat_session = common_chat_session(st.chat_tmpls.get(), st.vocab, in);
