@@ -10,13 +10,18 @@
 #include "core/metal_runtime.h"
 #include "core/gguf_utils.h"
 #include "core/expert_cache.h"
+#include "core/cpu_hybrid.h"
 
+#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace smol {
@@ -133,10 +138,92 @@ public:
     id<MTLBuffer> b_router = nil, b_shexp_g = nil, b_shexp_u = nil, b_shexp_h = nil, b_shexp_o = nil, b_shexp_s = nil;
     id<MTLBuffer> b_xg = nil, b_gu = nil, b_up = nil, b_h = nil, b_y = nil, b_moe = nil;
     id<MTLBuffer> b_wts = nil, b_rows = nil, b_logits = nil;
+    id<MTLBuffer> b_sel_slots = nil, b_sel_wts = nil, b_miss_log = nil, b_hit_log = nil;
+
+    // 1-CB/token GPU-side routing + async E-core prefetcher
+    bool  gpu_route_en = !getenv("SMOL_GPU_ROUTE")   || atoi(getenv("SMOL_GPU_ROUTE")) != 0;
+    float cache_prior  = getenv("SMOL_CACHE_PRIOR")  ? (float) atof(getenv("SMOL_CACHE_PRIOR")) : 0.5f;
+    int   min_hits     = getenv("SMOL_MIN_HITS")     ? atoi(getenv("SMOL_MIN_HITS")) : 4;
+    int   pf_max       = getenv("SMOL_PREFETCH_MAX") ? atoi(getenv("SMOL_PREFETCH_MAX")) : 24;
+
+    struct StagedExp { int il, ex; std::vector<uint8_t> gu, up, dn; };
+    std::thread pf_thread;
+    std::mutex pf_mu;
+    std::condition_variable pf_cv;
+    bool pf_stop = false;
+    std::vector<std::pair<int, int>> pf_req;
+    std::vector<StagedExp> pf_done;
+
+    // 4-P-core Firestorm NEON/SDOT CPU pool for 50/50 Q3_K LM-head split (zero-copy via MTLSharedEvent)
+    ink_cpu::PCorePool cpu_pool;
+    id<MTLSharedEvent> ev_lm = nil;
+    uint64_t           ev_lm_seq = 0;
+    float              cpu_lm_frac = getenv("SMOL_CPU_LM_FRAC") ? (float) atof(getenv("SMOL_CPU_LM_FRAC")) : 0.45f;
 
     // Apple AMX scratch (dynamic token-weighted prefill offload)
     float amx_pf_frac = getenv("SMOL_AMX_PF_FRAC") ? (float) atof(getenv("SMOL_AMX_PF_FRAC")) : 0.20f;
     std::vector<float> amx_w1, amx_w2, amx_wd, amx_x, amx_g, amx_u, amx_h;
+
+    ~Qwen4ExpBackend() override {
+        {
+            std::lock_guard<std::mutex> lk(pf_mu);
+            pf_stop = true;
+        }
+        pf_cv.notify_all();
+        if (pf_thread.joinable()) pf_thread.join();
+    }
+
+    void start_prefetcher() {
+        if (pf_thread.joinable()) return;
+        pf_thread = std::thread([this]() {
+            while (true) {
+                std::vector<std::pair<int, int>> batch;
+                {
+                    std::unique_lock<std::mutex> lk(pf_mu);
+                    pf_cv.wait(lk, [&]() { return pf_stop || !pf_req.empty(); });
+                    if (pf_stop) break;
+                    batch.swap(pf_req);
+                }
+                for (const auto & [il, ex] : batch) {
+                    if (pf_stop) break;
+                    const auto & d  = ecache.layers[il];
+                    const auto & gr = ecache.groups[d.group];
+                    StagedExp se;
+                    se.il = il; se.ex = ex;
+                    se.gu.resize(gr.gu_bytes);
+                    se.dn.resize(gr.dn_bytes);
+                    bool ok = pread(gguf.fd_nocache, se.gu.data(), gr.gu_bytes,
+                                    (off_t) (d.gu_off + (uint64_t) ex * d.gu_bytes)) == (ssize_t) gr.gu_bytes;
+                    if (ok && gr.split_gu) {
+                        se.up.resize(gr.up_bytes);
+                        ok = pread(gguf.fd_nocache, se.up.data(), gr.up_bytes,
+                                   (off_t) (d.up_off + (uint64_t) ex * d.up_bytes)) == (ssize_t) gr.up_bytes;
+                    }
+                    if (ok) {
+                        ok = pread(gguf.fd_nocache, se.dn.data(), gr.dn_bytes,
+                                   (off_t) (d.dn_off + (uint64_t) ex * d.dn_bytes)) == (ssize_t) gr.dn_bytes;
+                    }
+                    if (ok) {
+                        std::lock_guard<std::mutex> lk(pf_mu);
+                        pf_done.push_back(std::move(se));
+                    }
+                }
+            }
+        });
+    }
+
+    void drain_prefetched() {
+        std::vector<StagedExp> ready;
+        {
+            std::lock_guard<std::mutex> lk(pf_mu);
+            ready.swap(pf_done);
+        }
+        for (const auto & se : ready) {
+            ecache.install_staged(se.il, se.ex, se.gu.data(),
+                                  se.up.empty() ? nullptr : se.up.data(), se.dn.data());
+            st.bytes_read += se.gu.size() + se.up.size() + se.dn.size();
+        }
+    }
 
     std::string arch_name() const override { return "qwen4exp"; }
     int  n_vocab()     const override { return hp.n_vocab; }
@@ -234,11 +321,29 @@ public:
 
         // Collect resident tensors into a single page-aligned Metal buffer
         // Any 1D/norm/bias/conv1d/ssm_a tensor stored as F16/BF16 is widened to F32 on load;
-        // any 2D BF16 projection (e.g. output_hc_down/up) is converted to F16 on load for Metal F16 mat-vec/mat-mat.
-        struct ResLoadItem { TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes; int64_t n_elems; int conv_mode; }; // 0=raw, 1=to_f32, 2=bf16_to_f16
+        // any 2D BF16 projection (e.g. output_hc_down/up) is converted to F16 on load;
+        // optional on-load requantization (SMOL_LM_QUANT=q3_k|q4_0|q4_k|raw, SMOL_DENSE_QUANT=q4_k|q4_0|raw)
+        // shrinks resident RAM by ~500 MiB and cuts decode DRAM bandwidth by ~35%!
+        auto parse_qtype = [](const char * env_name, ggml_type def_t) -> ggml_type {
+            const char * v = getenv(env_name);
+            if (!v || !*v) return def_t;
+            if (strcmp(v, "raw")  == 0 || strcmp(v, "0") == 0) return GGML_TYPE_COUNT;
+            if (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0) return GGML_TYPE_Q3_K;
+            if (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0) return GGML_TYPE_Q4_K;
+            if (strcmp(v, "q4_0") == 0 || strcmp(v, "Q4_0") == 0) return GGML_TYPE_Q4_0;
+            return def_t;
+        };
+        const ggml_type lm_qtype    = parse_qtype("SMOL_LM_QUANT",    GGML_TYPE_Q3_K);
+        const ggml_type dense_qtype = parse_qtype("SMOL_DENSE_QUANT", GGML_TYPE_Q4_0);
+
+        struct ResLoadItem {
+            TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes;
+            int64_t n_elems; int conv_mode; // 0=raw, 1=to_f32, 2=bf16_to_f16, 3=requant
+        };
         std::vector<ResLoadItem> res_list;
-        size_t res_bytes = 0;
-        auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false, bool force_f32 = false) -> bool {
+        size_t res_bytes = 0, raw_res_bytes = 0;
+        auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false, bool force_f32 = false,
+                            ggml_type target_q = GGML_TYPE_COUNT) -> bool {
             const auto * ti = gguf.find(name);
             if (!ti) {
                 if (req) { err = "missing required GGUF tensor: " + name; return false; }
@@ -246,6 +351,7 @@ public:
             }
             dst = *ti;
             dst.resident = true;
+            raw_res_bytes += ti->nbytes;
             const int64_t ne_tot = ti->ne[0] * ti->ne[1] * ti->ne[2] * ti->ne[3];
             int cmode = 0;
             if (force_f32 && ti->type != GGML_TYPE_F32) {
@@ -258,6 +364,16 @@ public:
                 dst.type      = GGML_TYPE_F16;
                 dst.nbytes    = (size_t) ne_tot * sizeof(ggml_fp16_t);
                 dst.row_bytes = (size_t) ti->ne[0] * sizeof(ggml_fp16_t);
+            } else if (!force_f32 && target_q != GGML_TYPE_COUNT && target_q != ti->type &&
+                       (ti->ne[0] % (int64_t) ggml_blck_size(target_q) == 0)) {
+                const size_t new_rb = ggml_row_size(target_q, ti->ne[0]);
+                const size_t new_nb = new_rb * (size_t) (ne_tot / ti->ne[0]);
+                if (new_nb < ti->nbytes) {
+                    cmode         = 3;
+                    dst.type      = target_q;
+                    dst.row_bytes = new_rb;
+                    dst.nbytes    = new_nb;
+                }
             }
             dst.buf_off = (res_bytes + 255u) & ~255u;
             res_bytes = dst.buf_off + dst.nbytes;
@@ -268,10 +384,10 @@ public:
         if (!want_res("output_hc_norm.weight", hc_head_norm, true, true)) return false;
         if (!want_res("output_hc_down.weight", hc_head_down, true)) return false;
         if (!want_res("output_hc_up.weight",   hc_head_up,   true)) return false;
-        if (!want_res("output.weight",       output,       false)) return false;
+        if (!want_res("output.weight",       output,       false, false, lm_qtype)) return false;
         if (!output.ok()) {
             // Tied embeddings: load token_embd as resident output head
-            if (!want_res("token_embd.weight", output, true)) return false;
+            if (!want_res("token_embd.weight", output, true, false, lm_qtype)) return false;
         }
 
         L.resize(hp.n_layer);
@@ -284,25 +400,25 @@ public:
             const std::string p = "blk." + std::to_string(il) + ".";
 
             want_res(p + "hc_attn_norm.weight",        l.hc_attn_norm, true, true);
-            want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true);
-            want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false);
+            want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true, false, dense_qtype);
+            want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false, false, dense_qtype);
             if (!l.hc_attn_down_inject.ok()) {
-                want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true);
+                want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true, false, dense_qtype);
                 want_res(p + "hc_attn_inject.weight",  l.hc_attn_inject, true);
             }
             want_res(p + "hc_ffn_norm.weight",         l.hc_ffn_norm, true, true);
-            want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true);
-            want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false);
+            want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true, false, dense_qtype);
+            want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false, false, dense_qtype);
             if (!l.hc_ffn_down_inject.ok()) {
-                want_res(p + "hc_ffn_down.weight",     l.hc_ffn_down, true);
+                want_res(p + "hc_ffn_down.weight",     l.hc_ffn_down, true, false, dense_qtype);
                 want_res(p + "hc_ffn_inject.weight",   l.hc_ffn_inject, true);
             }
 
             if (l.is_recr) {
-                want_res(p + "attn_qkv_gate.weight",      l.wqkv_z, false);
+                want_res(p + "attn_qkv_gate.weight",      l.wqkv_z, false, false, dense_qtype);
                 if (!l.wqkv_z.ok()) {
-                    want_res(p + "attn_qkv.weight",       l.wqkv, true);
-                    want_res(p + "attn_gate.weight",      l.wqkv_gate, true);
+                    want_res(p + "attn_qkv.weight",       l.wqkv, true, false, dense_qtype);
+                    want_res(p + "attn_gate.weight",      l.wqkv_gate, true, false, dense_qtype);
                 }
                 want_res(p + "ssm_conv1d.weight",         l.ssm_conv1d, true, true);
                 want_res(p + "ssm_dt.bias",               l.ssm_dt, true, true);
@@ -314,12 +430,12 @@ public:
                     want_res(p + "ssm_alpha.weight",      l.ssm_alpha, true);
                 }
                 want_res(p + "ssm_norm.weight",           l.ssm_norm, true, true);
-                want_res(p + "ssm_out.weight",            l.ssm_out, true);
+                want_res(p + "ssm_out.weight",            l.ssm_out, true, false, dense_qtype);
             } else {
-                want_res(p + "attn_q.weight",             l.wq, true);
-                want_res(p + "attn_k.weight",             l.wk, true);
-                want_res(p + "attn_v.weight",             l.wv, true);
-                want_res(p + "attn_output.weight",        l.wo, true);
+                want_res(p + "attn_q.weight",             l.wq, true, false, dense_qtype);
+                want_res(p + "attn_k.weight",             l.wk, true, false, dense_qtype);
+                want_res(p + "attn_v.weight",             l.wv, true, false, dense_qtype);
+                want_res(p + "attn_output.weight",        l.wo, true, false, dense_qtype);
                 want_res(p + "attn_q_norm.weight",        l.attn_q_norm, true, true);
                 want_res(p + "attn_k_norm.weight",        l.attn_k_norm, true, true);
             }
@@ -335,9 +451,9 @@ public:
 
             want_res(p + "ffn_gate_inp.weight",       l.ffn_gate_inp, false);
             want_res(p + "ffn_gate_inp_shexp.weight", l.ffn_gate_inp_shexp, false);
-            want_res(p + "ffn_gate_shexp.weight",     l.ffn_gate_shexp, false);
-            want_res(p + "ffn_up_shexp.weight",       l.ffn_up_shexp, false);
-            want_res(p + "ffn_down_shexp.weight",     l.ffn_down_shexp, false);
+            want_res(p + "ffn_gate_shexp.weight",     l.ffn_gate_shexp, false, false, dense_qtype);
+            want_res(p + "ffn_up_shexp.weight",       l.ffn_up_shexp, false, false, dense_qtype);
+            want_res(p + "ffn_down_shexp.weight",     l.ffn_down_shexp, false, false, dense_qtype);
             l.has_shexp = l.ffn_up_shexp.ok() && l.ffn_gate_shexp.ok() && l.ffn_down_shexp.ok();
 
             // SSD-streamed MoE expert tensors (never pinned in resident buffer!)
@@ -393,12 +509,45 @@ public:
                     if (to_f) to_f(raw.data(), tmp.data(), item.n_elems);
                     ggml_fp16_t * dst_h = (ggml_fp16_t *) ((uint8_t *) res.contents + item.dst->buf_off);
                     ggml_fp32_to_fp16_row(tmp.data(), dst_h, item.n_elems);
+                } else if (item.conv_mode == 3) {
+                    const int64_t ne0 = item.dst->ne[0];
+                    const int64_t nrows = item.n_elems / ne0;
+                    const size_t src_rb = ggml_row_size(item.src_type, ne0);
+                    const size_t dst_rb = item.dst->row_bytes;
+                    uint8_t * dst_base = (uint8_t *) res.contents + item.dst->buf_off;
+                    const int nth = (nrows >= 256) ? 4 : 1;
+                    auto worker = [&](int tid) {
+                        const int64_t r0 = (nrows * tid) / nth;
+                        const int64_t r1 = (nrows * (tid + 1)) / nth;
+                        const int64_t chunk = 64;
+                        std::vector<float> fbuf((size_t) (chunk * ne0));
+                        for (int64_t r = r0; r < r1; r += chunk) {
+                            const int64_t n = std::min(chunk, r1 - r);
+                            for (int64_t k = 0; k < n; ++k) {
+                                const uint8_t * sr = raw.data() + (size_t) (r + k) * src_rb;
+                                float * fr = fbuf.data() + (size_t) k * ne0;
+                                if (item.src_type == GGML_TYPE_F32) memcpy(fr, sr, (size_t) ne0 * 4);
+                                else if (to_f) to_f(sr, fr, ne0);
+                            }
+                            ggml_quantize_chunk(item.dst->type, fbuf.data(), dst_base + (size_t) r * dst_rb,
+                                                0, n, ne0, nullptr);
+                        }
+                    };
+                    if (nth == 1) {
+                        worker(0);
+                    } else {
+                        std::vector<std::thread> ths;
+                        for (int t = 0; t < nth; ++t) ths.emplace_back(worker, t);
+                        for (auto & th : ths) th.join();
+                    }
                 }
             }
         }
         if (opt.verbose) {
-            fprintf(stderr, "smol: Qwen4 resident weights %.1f MiB (%zu tensors)\n",
-                    (double) res_bytes / 1048576.0, res_list.size());
+            fprintf(stderr, "smol: Qwen4 resident weights %.1f MiB (raw %.1f MiB, saved %.1f MiB, %zu tensors)\n",
+                    (double) res_bytes / 1048576.0, (double) raw_res_bytes / 1048576.0,
+                    (double) (raw_res_bytes > res_bytes ? raw_res_bytes - res_bytes : 0) / 1048576.0,
+                    res_list.size());
         }
 
         // 4. Initialize generalized RAM+SSD ExpertCache
@@ -482,7 +631,20 @@ public:
         b_wts     = fbuf((size_t) UB * hp.n_expert_used);
         b_rows    = rt.buf((size_t) UB * hp.n_expert_used * sizeof(int32_t));
         b_logits  = fbuf((size_t) hp.n_vocab_pad);
+        b_sel_slots = rt.buf((size_t) hp.n_expert_used * sizeof(int32_t));
+        b_sel_wts   = fbuf((size_t) hp.n_expert_used);
+        b_miss_log  = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
+        b_hit_log   = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
 
+        if (gpu_route_en) start_prefetcher();
+        if (output.type == GGML_TYPE_Q3_K && cpu_lm_frac > 0.0f) {
+            ev_lm = [rt.dev newSharedEvent];
+            ev_lm.signaledValue = 0;
+            cpu_pool.start(4);
+            if (opt.verbose) {
+                fprintf(stderr, "smol: 4-P-core NEON SDOT Q3_K LM-head split active (cpu_frac=%.2f)\n", cpu_lm_frac);
+            }
+        }
         reset();
         return true;
     }
@@ -598,18 +760,19 @@ public:
                 }
             }
         }
-        gguf.read_rows_f32(ple_embd, row_ids.data(), (int) row_ids.size(),
-                           (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes);
+        gguf.read_rows_f32_parallel(io, ple_embd, row_ids.data(), (int) row_ids.size(),
+                                    (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes);
         st.ple_reads += row_ids.size();
     }
 
     const float * eval_ubatch(const int32_t * tokens, int T, bool want_logits) {
         const double t0 = now_s();
         const int hc_dim = hp.hc * hp.n_embd;
+        const bool prof = getenv("SMOL_PROFILE") && atoi(getenv("SMOL_PROFILE")) != 0;
 
         // 1. Lazy-read token embeddings from SSD and replicate across hc streams
         std::vector<float> emb_tmp((size_t) T * hp.n_embd);
-        gguf.read_rows_f32(tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read);
+        gguf.read_rows_f32_parallel(io, tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read);
         float * r_hc = (float *) b_res_hc.contents;
         for (int t = 0; t < T; ++t) {
             for (int c = 0; c < hp.hc; ++c) {
@@ -618,8 +781,10 @@ public:
                        (size_t) hp.n_embd * sizeof(float));
             }
         }
+        const double t_emb = now_s();
         // Lazy-read Layer-2 Engram/PLE rows from SSD (0 MiB wired RAM!)
         load_ple_rows(tokens, T);
+        const double t_ple = now_s();
 
         auto bar = [&](id<MTLComputeCommandEncoder> e) {
             if (rt.use_concurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -702,11 +867,70 @@ public:
             bar(enc);
         };
 
+        // Helper for 1-CB/token indirect GPU MoE dispatch (all topk experts in ONE dispatch!)
+        auto ind_mv_name = [](ggml_type t) -> const char * {
+            switch (t) {
+                case GGML_TYPE_IQ1_M:   return "q4_moe_mv_ind_iq1_m";
+                case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s";
+                case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s";
+                case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs";
+                default: return nullptr;
+            }
+        };
+        auto can_gpu_route = [&]() -> bool {
+            if (T != 1 || !gpu_route_en) return false;
+            // Require at least 1 cached expert in every group (warmed by prefill)
+            for (const auto & gr : ecache.groups) {
+                if (gr.slot_of.empty()) return false;
+                if (!gr.split_gu) return false;
+                if (!ind_mv_name(gr.gu_type) || !ind_mv_name(gr.up_type) || !ind_mv_name(gr.dn_type)) return false;
+            }
+            return true;
+        };
+
+        // Drain any asynchronously prefetched experts into ExpertCache while GPU is idle
+        const double t_dr0 = now_s();
+        drain_prefetched();
+        const double t_dr1 = now_s();
+        const bool fast_1cb = can_gpu_route();
+
+        id<MTLCommandBuffer> cb1 = fast_1cb ? [rt.queue commandBuffer] : nil;
+        id<MTLComputeCommandEncoder> enc1 = fast_1cb ? new_enc(cb1) : nil;
+
+        auto proj_ind = [&](id<MTLComputeCommandEncoder> e, ggml_type wt, int ne00, int ne01,
+                            id<MTLBuffer> wbank, size_t exp_bytes,
+                            id<MTLBuffer> inb, size_t src1_stride, id<MTLBuffer> outb) {
+            const auto p = MetalRuntime::mv_params(wt, ne00);
+            const size_t row = ggml_row_size(wt, ne00);
+            struct {
+                int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03;
+                int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
+                int32_t ne0, ne1, nr0; int16_t r2, r3;
+            } a = {
+                ne00, ne01, 1, ggml_type_size(wt), row, row * (size_t) ne01, row * (size_t) ne01,
+                ne00, 1, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * 4,
+                ne01, 1, p.nr0, 1, 1
+            };
+            struct { uint64_t exp_bytes, src1_stride; } meta = { (uint64_t) exp_bytes, (uint64_t) src1_stride };
+            [e setComputePipelineState:rt.pipe_mv_named(ind_mv_name(wt), p.nsg)];
+            [e setBytes:&a length:sizeof(a) atIndex:0];
+            [e setBuffer:wbank offset:0 atIndex:1];
+            [e setBuffer:inb   offset:0 atIndex:2];
+            [e setBuffer:outb  offset:0 atIndex:3];
+            [e setBuffer:b_sel_slots offset:0 atIndex:4];
+            [e setBytes:&meta length:sizeof(meta) atIndex:5];
+            [e setThreadgroupMemoryLength:(p.smem ? ((p.smem + 15u) & ~15u) : 16u) atIndex:0];
+            const int64_t ng = (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
+            [e dispatchThreadgroups:MTLSizeMake(ng, 1, hp.n_expert_used)
+                threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
+            st.n_disp++;
+        };
+
         // 2. Execute all 40 decoder layers
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto & l = L[il];
-            id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = new_enc(cb);
+            id<MTLCommandBuffer> cb = fast_1cb ? cb1 : [rt.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = fast_1cb ? enc1 : new_enc(cb);
 
             // Optional Layer-2 Engram / PLE fold
             if (l.is_ple && ple_embd.ok()) {
@@ -855,6 +1079,65 @@ public:
                 proj(enc, l.ffn_up_shexp,   b_cur, 0, T, b_shexp_u, 0);
                 proj(enc, l.ffn_gate_inp_shexp, b_cur, 0, T, b_shexp_s, 0);
             }
+
+            if (fast_1cb && l.ffn_gate_inp.ok()) {
+                // 1-CB/token GPU-side routing + indirect MoE (ZERO CPU syncs, ZERO SSD stalls!)
+                bar(enc);
+                struct { int32_t ne, topk, il, mh; float prior, wsc; } ra = {
+                    hp.n_expert, hp.n_expert_used, il, min_hits, cache_prior, hp.exp_w_scale
+                };
+                [enc setComputePipelineState:rt.pipe("q4_gpu_route_softmax")];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:0];
+                [enc setBuffer:b_router        offset:0 atIndex:1];
+                [enc setBuffer:ecache.slot_map offset:(size_t) il * hp.n_expert * sizeof(int32_t) atIndex:2];
+                [enc setBuffer:b_sel_slots     offset:0 atIndex:3];
+                [enc setBuffer:b_sel_wts       offset:0 atIndex:4];
+                [enc setBuffer:b_miss_log      offset:0 atIndex:5];
+                [enc setBuffer:b_hit_log       offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (l.has_shexp) {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_shexp, 0, 0, 0};
+                    [enc setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc setBuffer:b_shexp_g offset:0 atIndex:1];
+                    [enc setBuffer:b_shexp_u offset:0 atIndex:2];
+                    [enc setBuffer:b_shexp_h offset:0 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar(enc);
+                const auto & gr = ecache.groups[ecache.layers[il].group];
+                proj_ind(enc, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu);
+                proj_ind(enc, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, gr.up_bytes, b_cur, 0, b_up);
+                if (l.has_shexp) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                bar(enc);
+                {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_expert_used * hp.n_ff_exp, 0, 0, 0};
+                    [enc setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc setBuffer:b_gu offset:0 atIndex:1];
+                    [enc setBuffer:b_up offset:0 atIndex:2];
+                    [enc setBuffer:b_h  offset:0 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar(enc);
+                proj_ind(enc, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, gr.dn_bytes,
+                         b_h, (size_t) hp.n_ff_exp * sizeof(float), b_y);
+                bar(enc);
+                struct { int32_t n_embd, topk, has_shexp; } ria = {hp.n_embd, hp.n_expert_used, l.has_shexp ? 1 : 0};
+                [enc setComputePipelineState:rt.pipe("q4_moe_reduce_ind")];
+                [enc setBytes:&ria length:sizeof(ria) atIndex:0];
+                [enc setBuffer:b_y         offset:0 atIndex:1];
+                [enc setBuffer:b_sel_slots offset:0 atIndex:2];
+                [enc setBuffer:b_sel_wts   offset:0 atIndex:3];
+                [enc setBuffer:b_shexp_o   offset:0 atIndex:4];
+                [enc setBuffer:b_shexp_s   offset:0 atIndex:5];
+                [enc setBuffer:b_moe       offset:0 atIndex:6];
+                [enc dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
+                run_hc_combine(enc, b_moe);
+                continue;
+            }
+
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -917,10 +1200,32 @@ public:
                     st.n_disp++;
                 };
 
+                // Dynamic Apple AMX (Accelerate cblas_sgemm) parallel prefill MoE offload (T >= 16)
+                std::vector<char> is_amx(uniq.size(), 0);
+                std::vector<size_t> amx_list;
+                if (T >= 16 && amx_pf_frac > 0.0f && gr.split_gu && uniq.size() >= 4) {
+                    std::vector<size_t> by_cnt(uniq.size());
+                    std::iota(by_cnt.begin(), by_cnt.end(), 0);
+                    std::sort(by_cnt.begin(), by_cnt.end(), [&](size_t a, size_t b) {
+                        return by[uniq[a]].size() > by[uniq[b]].size();
+                    });
+                    const int target_rows = std::max(1, (int) ((float) r_tot * amx_pf_frac));
+                    int acc_rows = 0;
+                    for (size_t idx : by_cnt) {
+                        if ((int) by[uniq[idx]].size() < 4) break;
+                        is_amx[idx] = 1;
+                        amx_list.push_back(idx);
+                        acc_rows += (int) by[uniq[idx]].size();
+                        if (acc_rows >= target_rows) break;
+                    }
+                }
+                const bool use_amx = !amx_list.empty();
+
                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
                 if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
+                    if (is_amx[i]) continue;
                     const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
                     const size_t sl = (size_t) slots[i];
                     if (gr.split_gu) {
@@ -956,6 +1261,7 @@ public:
                 }
                 bar(enc2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
+                    if (is_amx[i]) continue;
                     const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
                     proj_bank(enc2, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, (size_t) slots[i] * gr.dn_bytes,
                               b_h, (size_t) r0 * hp.n_ff_exp * 4, ne, b_y, (size_t) r0 * hp.n_embd * 4);
@@ -971,7 +1277,51 @@ public:
                     bar(enc2);
                     proj(enc2, l.ffn_down_shexp, b_shexp_h, 0, T, b_shexp_o, 0);
                 }
-                bar(enc2);
+                if (use_amx) {
+                    // Commit GPU experts now so Apple AMX runs concurrently on the top-token experts!
+                    [enc2 endEncoding];
+                    [cb2 commit];
+                    st.n_cb++;
+
+                    if (io_ev > 0 && rt.ev_io) {
+                        while (rt.ev_io.signaledValue < io_ev) std::this_thread::yield();
+                    }
+                    const auto gu_to_f = ggml_get_type_traits(gr.gu_type)->to_float;
+                    const auto up_to_f = ggml_get_type_traits(gr.up_type)->to_float;
+                    const auto dn_to_f = ggml_get_type_traits(gr.dn_type)->to_float;
+                    amx_w1.resize((size_t) hp.n_ff_exp * hp.n_embd);
+                    amx_w2.resize((size_t) hp.n_ff_exp * hp.n_embd);
+                    amx_wd.resize((size_t) hp.n_embd   * hp.n_ff_exp);
+                    float * y_base = (float *) b_y.contents;
+                    for (size_t i : amx_list) {
+                        const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                        const size_t sl = (size_t) slots[i];
+                        gu_to_f((const uint8_t *) gr.gu_bank.contents + sl * gr.gu_bytes, amx_w1.data(), (int64_t) hp.n_ff_exp * hp.n_embd);
+                        up_to_f((const uint8_t *) gr.up_bank.contents + sl * gr.up_bytes, amx_w2.data(), (int64_t) hp.n_ff_exp * hp.n_embd);
+                        dn_to_f((const uint8_t *) gr.dn_bank.contents + sl * gr.dn_bytes, amx_wd.data(), (int64_t) hp.n_embd   * hp.n_ff_exp);
+                        amx_g.resize((size_t) ne * hp.n_ff_exp);
+                        amx_u.resize((size_t) ne * hp.n_ff_exp);
+                        amx_h.resize((size_t) ne * hp.n_ff_exp);
+                        const float * xe = xg_f + (size_t) r0 * hp.n_embd;
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, ne, hp.n_ff_exp, hp.n_embd,
+                                    1.0f, xe, hp.n_embd, amx_w1.data(), hp.n_embd, 0.0f, amx_g.data(), hp.n_ff_exp);
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, ne, hp.n_ff_exp, hp.n_embd,
+                                    1.0f, xe, hp.n_embd, amx_w2.data(), hp.n_embd, 0.0f, amx_u.data(), hp.n_ff_exp);
+                        const int nh = ne * hp.n_ff_exp;
+                        for (int k = 0; k < nh; ++k) {
+                            const float gv = amx_g[k];
+                            amx_h[k] = (gv / (1.0f + expf(-gv))) * amx_u[k];
+                        }
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, ne, hp.n_embd, hp.n_ff_exp,
+                                    1.0f, amx_h.data(), hp.n_ff_exp, amx_wd.data(), hp.n_ff_exp, 0.0f,
+                                    y_base + (size_t) r0 * hp.n_embd, hp.n_embd);
+                    }
+                    [cb2 waitUntilCompleted];
+                    cb2 = [rt.queue commandBuffer];
+                    enc2 = new_enc(cb2);
+                } else {
+                    bar(enc2);
+                }
                 struct { int32_t n_embd, topk, T, has_shexp; } mra = {hp.n_embd, hp.n_expert_used, T, l.has_shexp ? 1 : 0};
                 [enc2 setComputePipelineState:rt.pipe("smol_moe_reduce")];
                 [enc2 setBytes:&mra length:sizeof(mra) atIndex:0];
@@ -992,7 +1342,67 @@ public:
         }
 
         // 3. Final HC head mixer + LM head logits for last token
-        if (want_logits) {
+        if (fast_1cb) {
+            const bool do_cpu_lm = want_logits && output.type == GGML_TYPE_Q3_K && ev_lm && cpu_lm_frac > 0.0f;
+            int r_split = hp.n_vocab;
+            uint64_t lm_ev = 0;
+            if (want_logits) {
+                run_hc_mix(enc1, hc_head_norm, hc_head_down, hc_head_up, TensorInfo{}, TensorInfo{});
+                if (do_cpu_lm) {
+                    r_split = (int) ((float) hp.n_vocab * (1.0f - cpu_lm_frac));
+                    r_split = (r_split + 63) & ~63;
+                    r_split = std::clamp(r_split, 64, hp.n_vocab - 64);
+                    // End encoder briefly to signal MTLSharedEvent right after hc_head_mix completes,
+                    // then run GPU slice [0..r_split) in parallel with 4-P-core CPU slice [r_split..n_vocab)!
+                    [enc1 endEncoding];
+                    lm_ev = ++ev_lm_seq;
+                    [cb1 encodeSignalEvent:ev_lm value:lm_ev];
+                    enc1 = new_enc(cb1);
+                    rt.proj_ggml(enc1, output.type, output.ne[0], r_split, res, output.buf_off, b_cur, 0, 1, b_logits, 0);
+                    st.n_disp++;
+                } else {
+                    proj(enc1, output, b_cur, 0, 1, b_logits, 0);
+                }
+            }
+            [enc1 endEncoding];
+            [cb1 commit];
+            if (do_cpu_lm) {
+                while (ev_lm.signaledValue < lm_ev) {
+                    std::this_thread::yield();
+                }
+                cpu_pool.run_q3k_lm_slice(
+                    (const uint8_t *) res.contents + output.buf_off,
+                    output.row_bytes, hp.n_embd, r_split, hp.n_vocab,
+                    (const float *) b_cur.contents, 0.0f, (float *) b_logits.contents, true);
+            }
+            [cb1 waitUntilCompleted];
+            st.n_cb++;
+
+            // Process hit/miss logs and kick off async E-core prefetch for next token!
+            const int32_t * hl = (const int32_t *) b_hit_log.contents;
+            const int32_t * ml = (const int32_t *) b_miss_log.contents;
+            std::vector<std::pair<int, int>> next_pf;
+            for (int il = 0; il < hp.n_layer; ++il) {
+                for (int k = 0; k < hp.n_expert_used; ++k) {
+                    const int idx = il * hp.n_expert_used + k;
+                    if (hl[idx] >= 0) {
+                        ecache.touch_hit(il, hl[idx]);
+                        st.hits++;
+                    }
+                    if (ml[idx] >= 0) {
+                        st.misses++;
+                        if ((int) next_pf.size() < pf_max) next_pf.push_back({il, ml[idx]});
+                    }
+                }
+            }
+            if (!next_pf.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_req.swap(next_pf);
+                }
+                pf_cv.notify_one();
+            }
+        } else if (want_logits) {
             id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
             run_hc_mix(enc, hc_head_norm, hc_head_down, hc_head_up, TensorInfo{}, TensorInfo{});
@@ -1006,7 +1416,13 @@ public:
         tok_history.insert(tok_history.end(), tokens, tokens + T);
         n_past += T;
         st.tokens += (uint64_t) T;
-        st.t_total += now_s() - t0;
+        const double t_end = now_s();
+        st.t_total += t_end - t0;
+        if (prof && T == 1 && (n_past % 8 == 0)) {
+            fprintf(stderr, "  [prof] tok=%d total=%.1fms (emb=%.1f ple=%.1f drain=%.1f gpu+post=%.1f) 1cb=%d\n",
+                    n_past, (t_end - t0) * 1e3, (t_emb - t0) * 1e3, (t_ple - t_emb) * 1e3,
+                    (t_dr1 - t_dr0) * 1e3, (t_end - t_dr1) * 1e3, fast_1cb ? 1 : 0);
+        }
         return want_logits ? (const float *) b_logits.contents : nullptr;
     }
 

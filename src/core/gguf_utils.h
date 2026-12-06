@@ -164,6 +164,37 @@ struct GGUFFile {
         }
         return true;
     }
+
+    // Parallel lazy SSD row reader + dequantizer to FP32 (for Qwen4's 16-head Engram/PLE table!).
+    template <typename PoolT>
+    bool read_rows_f32_parallel(PoolT & pool, const TensorInfo & ti, const int32_t * row_ids, int n_rows,
+                                float * dst_f32, float scale = 1.0f, uint64_t * bytes_out = nullptr) const {
+        if (n_rows <= 2) return read_rows_f32(ti, row_ids, n_rows, dst_f32, scale, bytes_out);
+        const int64_t row_elems = ti.ne[0];
+        const size_t  rb = ti.row_bytes;
+        std::vector<uint8_t> raw((size_t) n_rows * rb);
+        std::vector<typename PoolT::Job> jobs;
+        jobs.reserve((size_t) n_rows);
+        for (int i = 0; i < n_rows; ++i) {
+            int64_t r = row_ids[i];
+            if (r < 0 || r >= ti.ne[1]) r = 0;
+            jobs.push_back({fd_cached, ti.file_off + (uint64_t) r * rb, rb, raw.data() + (size_t) i * rb, nullptr});
+        }
+        if (!pool.run_all(jobs)) return false;
+        const auto to_f = ggml_get_type_traits(ti.type)->to_float;
+        for (int i = 0; i < n_rows; ++i) {
+            const uint8_t * src = raw.data() + (size_t) i * rb;
+            float * out = dst_f32 + (size_t) i * (size_t) row_elems;
+            if (ti.type == GGML_TYPE_F32) memcpy(out, src, rb);
+            else if (to_f)                to_f(src, out, row_elems);
+            else                          memset(out, 0, (size_t) row_elems * sizeof(float));
+            if (scale != 1.0f) {
+                for (int64_t c = 0; c < row_elems; ++c) out[c] *= scale;
+            }
+        }
+        if (bytes_out) *bytes_out += (uint64_t) n_rows * rb;
+        return true;
+    }
 };
 
 } // namespace smol

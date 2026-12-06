@@ -54,12 +54,19 @@ public:
     int n_experts = 0;
     std::vector<ExpertLayerDesc> layers;
     std::vector<ExpertGroup>     groups;
+    id<MTLBuffer>                slot_map = nil; // [n_layers * n_experts] int32_t (>=0 slot, -1 SSD)
+
+    int32_t * slot_map_ptr() const { return slot_map ? (int32_t *) slot_map.contents : nullptr; }
 
     bool init(MetalRuntime & rt, int n_l, int n_e, const std::vector<ExpertLayerDesc> & descs,
               size_t cache_mib, bool verbose, std::string & err) {
         n_layers = n_l;
         n_experts = n_e;
         layers = descs;
+        slot_map = rt.buf((size_t) n_layers * (size_t) n_experts * sizeof(int32_t));
+        if (!slot_map) { err = "failed to allocate GPU slot_map"; return false; }
+        int32_t * smp = (int32_t *) slot_map.contents;
+        for (int i = 0; i < n_layers * n_experts; ++i) smp[i] = -1;
 
         // Group layers with identical (gu_type, dn_type, gu_bytes, up_bytes, dn_bytes)
         std::vector<int> layer_counts;
@@ -183,9 +190,14 @@ public:
             if (vic < 0) vic = 0;
 
             const int64_t key = (int64_t) il * n_experts + ex[idx];
-            if (gr.key_of[vic] >= 0) gr.slot_of.erase(gr.key_of[vic]);
+            int32_t * smp = slot_map_ptr();
+            if (gr.key_of[vic] >= 0) {
+                gr.slot_of.erase(gr.key_of[vic]);
+                if (smp) smp[gr.key_of[vic]] = -1;
+            }
             gr.key_of[vic] = key;
             gr.slot_of[key] = vic;
+            if (smp) smp[key] = vic;
             gr.lfu_score[vic] = 1.0f;
             gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[vic]);
             pinned[vic] = 1;
@@ -232,6 +244,47 @@ public:
             io.run_all(jobs);
         }
         st.t_read += now_s() - t0;
+    }
+
+    // Update LFU/LRU for an expert hit recorded by GPU-side routing
+    void touch_hit(int il, int ex) {
+        auto & gr = groups[layers[il].group];
+        const int64_t key = (int64_t) il * n_experts + ex;
+        auto it = gr.slot_of.find(key);
+        if (it == gr.slot_of.end()) return;
+        const int s = it->second;
+        gr.lfu_score[s] = gr.lfu_score[s] * 0.995f + 1.0f;
+        gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s]);
+    }
+
+    // Install a pre-read expert from CPU staging memory into an evicted cache slot (called while GPU is idle)
+    void install_staged(int il, int ex, const uint8_t * gu_src, const uint8_t * up_src, const uint8_t * dn_src) {
+        auto & gr = groups[layers[il].group];
+        const int64_t key = (int64_t) il * n_experts + ex;
+        if (gr.slot_of.count(key)) return; // already cached
+        int vic = -1;
+        float best_sc = 1e30f;
+        int scanned = 0;
+        for (int s : gr.lru) {
+            if (gr.lfu_score[s] < best_sc) { best_sc = gr.lfu_score[s]; vic = s; }
+            if (++scanned >= 32) break;
+        }
+        if (vic < 0) vic = gr.lru.front();
+        int32_t * smp = slot_map_ptr();
+        if (gr.key_of[vic] >= 0) {
+            gr.slot_of.erase(gr.key_of[vic]);
+            if (smp) smp[gr.key_of[vic]] = -1;
+        }
+        memcpy((uint8_t *) gr.gu_bank.contents + (size_t) vic * gr.gu_bytes, gu_src, gr.gu_bytes);
+        if (gr.split_gu && up_src) {
+            memcpy((uint8_t *) gr.up_bank.contents + (size_t) vic * gr.up_bytes, up_src, gr.up_bytes);
+        }
+        memcpy((uint8_t *) gr.dn_bank.contents + (size_t) vic * gr.dn_bytes, dn_src, gr.dn_bytes);
+        gr.key_of[vic] = key;
+        gr.slot_of[key] = vic;
+        if (smp) smp[key] = vic;
+        gr.lfu_score[vic] = 1.0f;
+        gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[vic]);
     }
 };
 

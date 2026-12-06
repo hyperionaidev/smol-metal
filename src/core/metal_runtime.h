@@ -280,8 +280,7 @@ struct MetalRuntime {
         }
     }
 
-    id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
-        const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix;
+    id<MTLComputePipelineState> pipe_mv_named(const std::string & fn, int nsg) {
         const std::string key = fn + "|mv|" + std::to_string(nsg);
         auto it = pso.find(key);
         if (it != pso.end()) return it->second;
@@ -306,6 +305,11 @@ struct MetalRuntime {
         }
         pso[key] = ps;
         return ps;
+    }
+
+    id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
+        const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix;
+        return pipe_mv_named(fn, nsg);
     }
 
     id<MTLComputePipelineState> pipe_mm(ggml_type t, bool bci, bool bco) {

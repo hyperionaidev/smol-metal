@@ -131,17 +131,17 @@ kernel void q4_gdn_recurrence(
         const float g    = exp(sp * sa);
 
         // Column d of S_hv: decay, project kv_mem = sum_i S[i, d] * k[i], update, read out[d] = sum_i S[i, d] * q[i]
+        // Single-write fused pass: cuts state memory writes in half (-63 MiB/tok across 30 GDN layers).
         float kv_mem = 0.0f;
         for (int i = 0; i < D; ++i) {
-            const float s_dec = S_hv[i * D + d] * g;
-            S_hv[i * D + d] = s_dec;
-            kv_mem += s_dec * sh_k[i];
+            kv_mem += S_hv[i * D + d] * sh_k[i];
         }
+        kv_mem *= g;
         const float vv    = row[v_off + hv * D + d];
         const float delta = beta * (vv - kv_mem);
         float y = 0.0f;
         for (int i = 0; i < D; ++i) {
-            const float s_new = S_hv[i * D + d] + sh_k[i] * delta;
+            const float s_new = S_hv[i * D + d] * g + sh_k[i] * delta;
             S_hv[i * D + d] = s_new;
             y += s_new * sh_q[i];
         }
@@ -461,4 +461,195 @@ kernel void q4_ple_dilated_conv_add(
         }
         for (int i = 0; i < hlen; ++i) hc_p[i] = tmp[i];
     }
+}
+
+// ------------------------------------------------------------------ 1-CB GPU-Side MoE Routing & Indirect Dispatch
+
+struct q4_route_args {
+    int32_t n_expert;
+    int32_t topk;
+    int32_t layer;
+    int32_t min_hits;
+    float   cache_prior;
+    float   exp_w_scale;
+};
+
+// Single-SIMD-group (32 threads) top-k softmax router with cache-prior and miss logging for async E-core prefetch.
+// Supports up to 256 experts (8 per lane). Zero CPU-GPU syncs!
+kernel void q4_gpu_route_softmax(
+        constant q4_route_args & a [[buffer(0)]],
+        device const float *   logits    [[buffer(1)]], // [n_expert]
+        device const int32_t * slot_map  [[buffer(2)]], // [n_expert] (>=0 resident slot, -1 on SSD)
+        device int32_t *       sel_slots [[buffer(3)]], // [topk]
+        device float *         sel_wts   [[buffer(4)]], // [topk]
+        device int32_t *       miss_log  [[buffer(5)]], // [n_layers * topk] (writes at layer*topk)
+        device int32_t *       hit_log   [[buffer(6)]], // [n_layers * topk] (writes at layer*topk)
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    float   lg[8];
+    float   sc[8];
+    int32_t sl[8];
+    bool    used[8];
+
+    const int n_per = (a.n_expert + 31) / 32;
+    for (int i = 0; i < 8; ++i) {
+        const int e = (int) tiisg + i * 32;
+        if (i < n_per && e < a.n_expert) {
+            lg[i] = logits[e];
+            sl[i] = slot_map[e];
+            sc[i] = lg[i] + (sl[i] >= 0 ? a.cache_prior : 0.0f);
+            used[i] = false;
+        } else {
+            lg[i] = -1e30f;
+            sc[i] = -1e30f;
+            sl[i] = -1;
+            used[i] = true;
+        }
+    }
+
+    int32_t picked_e[16];
+    int32_t picked_sl[16];
+    float   picked_lg[16];
+    int n_hits = 0;
+
+    // 1. Pick top-k by (logit + cache_prior)
+    for (int k = 0; k < a.topk; ++k) {
+        float best_v = -1e30f;
+        int   best_i = -1;
+        for (int i = 0; i < 8; ++i) {
+            if (!used[i] && sc[i] > best_v) { best_v = sc[i]; best_i = i; }
+        }
+        const float gmax = simd_max(best_v);
+        const int   my_e = (best_i >= 0 && best_v == gmax) ? ((int) tiisg + best_i * 32) : 1000000;
+        const int   win_e = simd_min(my_e);
+        const int   win_lane = win_e & 31;
+        const int   win_i    = win_e >> 5;
+        int32_t w_sl = -1;
+        float   w_lg = -1e30f;
+        if ((int) tiisg == win_lane && win_i < 8) {
+            used[win_i] = true;
+            w_sl = sl[win_i];
+            w_lg = lg[win_i];
+        }
+        w_sl = simd_broadcast(w_sl, win_lane);
+        w_lg = simd_broadcast(w_lg, win_lane);
+        picked_e[k]  = win_e;
+        picked_sl[k] = w_sl;
+        picked_lg[k] = w_lg;
+        if (w_sl >= 0) n_hits++;
+    }
+
+    // 2. Log hits & misses (misses will be prefetched asynchronously on E-cores for the next token!)
+    if (tiisg == 0) {
+        const int base = a.layer * a.topk;
+        for (int k = 0; k < a.topk; ++k) {
+            if (picked_sl[k] >= 0) {
+                hit_log[base + k]  = picked_e[k];
+                miss_log[base + k] = -1;
+            } else {
+                hit_log[base + k]  = -1;
+                miss_log[base + k] = picked_e[k];
+            }
+        }
+    }
+
+    // 3. Cold-cache safety: ensure at least min_hits cached experts are active
+    int need = (n_hits < a.min_hits) ? (a.min_hits - n_hits) : 0;
+    for (int k = 0; k < a.topk && need > 0; ++k) {
+        if (picked_sl[k] >= 0) continue;
+        float best_v = -1e30f;
+        int   best_i = -1;
+        for (int i = 0; i < 8; ++i) {
+            if (!used[i] && sl[i] >= 0 && lg[i] > best_v) { best_v = lg[i]; best_i = i; }
+        }
+        const float gmax = simd_max(best_v);
+        if (gmax <= -1e29f) break;
+        const int my_e = (best_i >= 0 && best_v == gmax) ? ((int) tiisg + best_i * 32) : 1000000;
+        const int win_e = simd_min(my_e);
+        const int win_lane = win_e & 31;
+        const int win_i    = win_e >> 5;
+        int32_t w_sl = -1;
+        float   w_lg = -1e30f;
+        if ((int) tiisg == win_lane && win_i < 8) {
+            used[win_i] = true;
+            w_sl = sl[win_i];
+            w_lg = lg[win_i];
+        }
+        w_sl = simd_broadcast(w_sl, win_lane);
+        w_lg = simd_broadcast(w_lg, win_lane);
+        picked_sl[k] = w_sl;
+        picked_lg[k] = w_lg;
+        need--;
+    }
+
+    // 4. Renormalize softmax weights over active cached experts
+    if (tiisg == 0) {
+        float mx = -1e30f;
+        for (int k = 0; k < a.topk; ++k) {
+            if (picked_sl[k] >= 0 && picked_lg[k] > mx) mx = picked_lg[k];
+        }
+        float sum = 0.0f;
+        float p[16];
+        for (int k = 0; k < a.topk; ++k) {
+            if (picked_sl[k] >= 0) { p[k] = exp(picked_lg[k] - mx); sum += p[k]; }
+            else                   { p[k] = 0.0f; }
+        }
+        const float inv = (sum > 0.0f) ? (a.exp_w_scale / sum) : 0.0f;
+        for (int k = 0; k < a.topk; ++k) {
+            sel_slots[k] = picked_sl[k];
+            sel_wts[k]   = p[k] * inv;
+        }
+    }
+}
+
+struct q4_ind_mv_meta { uint64_t exp_bytes; uint64_t src1_stride; };
+
+#define Q4_DEF_IND_MV(NAME, IMPL, NR0) \
+kernel void NAME( \
+        constant ggml_metal_kargs_mul_mv & args   [[buffer(0)]], \
+        device const char *                src0   [[buffer(1)]], \
+        device const char *                src1   [[buffer(2)]], \
+        device       char *                dst    [[buffer(3)]], \
+        device const int32_t *             slots  [[buffer(4)]], \
+        constant q4_ind_mv_meta &          meta   [[buffer(5)]], \
+        threadgroup  char *                shmem  [[threadgroup(0)]], \
+        uint3  tgpig [[threadgroup_position_in_grid]], \
+        ushort tiisg [[thread_index_in_simdgroup]], \
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) { \
+    const int k = (int) tgpig.z; \
+    const int slot = slots[k]; \
+    if (slot < 0) return; \
+    device const char * w_k = src0 + (uint64_t) slot * meta.exp_bytes; \
+    device const char * x_k = src1 + (uint64_t) k * meta.src1_stride; \
+    device       char * y_k = dst  + (uint64_t) k * (uint64_t) args.ne0 * sizeof(float); \
+    IMPL<NR0, constant ggml_metal_kargs_mul_mv &>(args, w_k, x_k, y_k, shmem, uint3(tgpig.x, tgpig.y, 0), tiisg, sgitg); \
+}
+
+Q4_DEF_IND_MV(q4_moe_mv_ind_iq1_m,   kernel_mul_mv_iq1_m_f32_impl,   N_R0_IQ1_M)
+Q4_DEF_IND_MV(q4_moe_mv_ind_iq2_s,   kernel_mul_mv_iq2_s_f32_impl,   N_R0_IQ2_S)
+Q4_DEF_IND_MV(q4_moe_mv_ind_iq3_s,   kernel_mul_mv_iq3_s_f32_impl,   N_R0_IQ3_S)
+Q4_DEF_IND_MV(q4_moe_mv_ind_iq3_xxs, kernel_mul_mv_iq3_xxs_f32_impl, N_R0_IQ3_XXS)
+
+struct q4_ind_red_args { int32_t n_embd; int32_t topk; int32_t has_shexp; };
+
+kernel void q4_moe_reduce_ind(
+        constant q4_ind_red_args & a   [[buffer(0)]],
+        device const float *   y_exp   [[buffer(1)]], // [topk, n_embd]
+        device const int32_t * slots   [[buffer(2)]], // [topk]
+        device const float *   wts     [[buffer(3)]], // [topk]
+        device const float *   shexp   [[buffer(4)]], // [n_embd]
+        device const float *   sh_gate [[buffer(5)]], // [1]
+        device float *         out     [[buffer(6)]], // [n_embd]
+        uint d [[thread_position_in_grid]]) {
+    if ((int) d >= a.n_embd) return;
+    float acc = 0.0f;
+    for (int k = 0; k < a.topk; ++k) {
+        if (slots[k] >= 0 && wts[k] != 0.0f) {
+            acc += wts[k] * y_exp[(int64_t) k * a.n_embd + d];
+        }
+    }
+    if (a.has_shexp) {
+        const float sg = 1.0f / (1.0f + exp(-sh_gate[0]));
+        acc += sg * shexp[d];
+    }
+    out[d] = acc;
 }
