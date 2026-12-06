@@ -1438,6 +1438,21 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 }
                 if (match) return true;
             }
+            // Catch long-period / alternating paragraph loops (e.g. 40-300 tok blocks repeating 3+ times)
+            constexpr size_t W = 20;
+            if (n >= W * 3) {
+                const size_t win_start = (n > 1024) ? (n - 1024) : 0;
+                int hits = 0;
+                for (size_t pos = win_start; pos + W <= n - W; ) {
+                    if (toks[pos] == toks[n - W] &&
+                        memcmp(toks.data() + pos, toks.data() + (n - W), W * sizeof(int32_t)) == 0) {
+                        if (++hits >= 2) return true; // 3 total occurrences (2 prior + current tail)
+                        pos += W;
+                    } else {
+                        ++pos;
+                    }
+                }
+            }
             return false;
         };
 
