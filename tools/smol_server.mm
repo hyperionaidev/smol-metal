@@ -1049,10 +1049,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             if (!req.reasoning_effort.empty()) {
                 std::string eff = req.reasoning_effort;
                 if (st.eng.arch_name() == "qwen4exp") {
-                    if (!req.enable_thinking || eff == "none" || eff == "off" || eff == "0.0") eff = "off";
-                    else if (eff == "minimal" || eff == "low") eff = "low";
-                    else if (eff == "max" || eff == "xhigh")   eff = "xhigh";
-                    else                                       eff = "high";
+                    if (!req.enable_thinking || eff == "none" || eff == "off" || eff == "0.0") eff = "\"off\"";
+                    else if (eff == "minimal" || eff == "low") eff = "\"low\"";
+                    else if (eff == "max" || eff == "xhigh")   eff = "\"xhigh\"";
+                    else                                       eff = "\"high\"";
                 }
                 in.chat_template_kwargs["reasoning_effort"] = eff;
             }
