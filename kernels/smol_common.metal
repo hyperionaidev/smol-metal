@@ -79,6 +79,24 @@ kernel void smol_scale_inplace(
     if ((int) i < a.n) x[i] *= a.f0;
 }
 
+struct smol_split_args { int32_t n0; int32_t n1; int32_t T; float scale0; float scale1; };
+
+// Splits packed [T, n0 + n1] into a [T, n0] (* scale0) and b [T, n1] (* scale1)
+kernel void smol_split_2d(
+        constant smol_split_args & a [[buffer(0)]],
+        device const float * src     [[buffer(1)]],
+        device float *       dst0    [[buffer(2)]],
+        device float *       dst1    [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int) gid.x;
+    const int t = (int) gid.y;
+    const int tot = a.n0 + a.n1;
+    if (i >= tot || t >= a.T) return;
+    const float v = src[(int64_t) t * tot + i];
+    if (i < a.n0) dst0[(int64_t) t * a.n0 + i] = v * a.scale0;
+    else          dst1[(int64_t) t * a.n1 + (i - a.n0)] = v * a.scale1;
+}
+
 struct smol_moe_reduce_args { int32_t n_embd; int32_t topk; int32_t T; int32_t has_shexp; };
 
 kernel void smol_moe_reduce(

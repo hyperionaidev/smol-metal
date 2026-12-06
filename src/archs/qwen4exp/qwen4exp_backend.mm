@@ -229,9 +229,11 @@ public:
         }
 
         // Collect resident tensors into a single page-aligned Metal buffer
-        std::vector<TensorInfo *> res_list;
+        // Any 1D/norm/bias/conv1d/ssm_a tensor stored as F16/BF16 is automatically widened to F32 on load.
+        struct ResLoadItem { TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes; int64_t n_elems; bool to_f32; };
+        std::vector<ResLoadItem> res_list;
         size_t res_bytes = 0;
-        auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false) -> bool {
+        auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false, bool force_f32 = false) -> bool {
             const auto * ti = gguf.find(name);
             if (!ti) {
                 if (req) { err = "missing required GGUF tensor: " + name; return false; }
@@ -239,13 +241,20 @@ public:
             }
             dst = *ti;
             dst.resident = true;
+            const int64_t ne_tot = ti->ne[0] * ti->ne[1] * ti->ne[2] * ti->ne[3];
+            const bool need_conv = force_f32 && (ti->type != GGML_TYPE_F32);
+            if (need_conv) {
+                dst.type      = GGML_TYPE_F32;
+                dst.nbytes    = (size_t) ne_tot * sizeof(float);
+                dst.row_bytes = (size_t) ti->ne[0] * sizeof(float);
+            }
             dst.buf_off = (res_bytes + 255u) & ~255u;
             res_bytes = dst.buf_off + dst.nbytes;
-            res_list.push_back(&dst);
+            res_list.push_back({&dst, ti->type, ti->file_off, ti->nbytes, ne_tot, need_conv});
             return true;
         };
 
-        if (!want_res("hc_head_norm.weight", hc_head_norm, true)) return false;
+        if (!want_res("hc_head_norm.weight", hc_head_norm, true, true)) return false;
         if (!want_res("hc_head_down.weight", hc_head_down, true)) return false;
         if (!want_res("hc_head_up.weight",   hc_head_up,   true)) return false;
         if (!want_res("output.weight",       output,       false)) return false;
@@ -263,14 +272,14 @@ public:
             l.is_ple  = (il == hp.ple_layer);
             const std::string p = "blk." + std::to_string(il) + ".";
 
-            want_res(p + "hc_attn_norm.weight",        l.hc_attn_norm, true);
+            want_res(p + "hc_attn_norm.weight",        l.hc_attn_norm, true, true);
             want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true);
             want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false);
             if (!l.hc_attn_down_inject.ok()) {
                 want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true);
                 want_res(p + "hc_attn_inject.weight",  l.hc_attn_inject, true);
             }
-            want_res(p + "hc_ffn_norm.weight",         l.hc_ffn_norm, true);
+            want_res(p + "hc_ffn_norm.weight",         l.hc_ffn_norm, true, true);
             want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true);
             want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false);
             if (!l.hc_ffn_down_inject.ok()) {
@@ -284,32 +293,32 @@ public:
                     want_res(p + "attn_qkv.weight",       l.wqkv, true);
                     want_res(p + "attn_gate.weight",      l.wqkv_gate, true);
                 }
-                want_res(p + "ssm_conv1d.weight",         l.ssm_conv1d, true);
-                want_res(p + "ssm_dt.bias",               l.ssm_dt, true);
-                want_res(p + "ssm_a",                     l.ssm_a, true);
+                want_res(p + "ssm_conv1d.weight",         l.ssm_conv1d, true, true);
+                want_res(p + "ssm_dt.bias",               l.ssm_dt, true, true);
+                want_res(p + "ssm_a",                     l.ssm_a, true, true);
                 want_res(p + "ssm_beta_alpha_cat.weight", l.ssm_beta_alpha_cat, false);
                 if (!l.ssm_beta_alpha_cat.ok()) {
                     want_res(p + "ssm_beta.weight",       l.ssm_beta, true);
                     want_res(p + "ssm_alpha.weight",      l.ssm_alpha, true);
                 }
-                want_res(p + "ssm_norm.weight",           l.ssm_norm, true);
+                want_res(p + "ssm_norm.weight",           l.ssm_norm, true, true);
                 want_res(p + "ssm_out.weight",            l.ssm_out, true);
             } else {
                 want_res(p + "attn_q.weight",             l.wq, true);
                 want_res(p + "attn_k.weight",             l.wk, true);
                 want_res(p + "attn_v.weight",             l.wv, true);
                 want_res(p + "attn_output.weight",        l.wo, true);
-                want_res(p + "attn_q_norm.weight",        l.attn_q_norm, true);
-                want_res(p + "attn_k_norm.weight",        l.attn_k_norm, true);
+                want_res(p + "attn_q_norm.weight",        l.attn_q_norm, true, true);
+                want_res(p + "attn_k_norm.weight",        l.attn_k_norm, true, true);
             }
 
             if (l.is_ple) {
                 want_res(p + "ple_key.weight",        l.ple_key, true);
                 want_res(p + "ple_value.weight",      l.ple_value, true);
-                want_res(p + "ple_norm_key.weight",   l.ple_norm_key, true);
-                want_res(p + "ple_norm_query.weight", l.ple_norm_query, true);
-                want_res(p + "ple_norm_conv.weight",  l.ple_norm_conv, true);
-                want_res(p + "ple_conv1d.weight",     l.ple_conv1d, true);
+                want_res(p + "ple_norm_key.weight",   l.ple_norm_key, true, true);
+                want_res(p + "ple_norm_query.weight", l.ple_norm_query, true, true);
+                want_res(p + "ple_norm_conv.weight",  l.ple_norm_conv, true, true);
+                want_res(p + "ple_conv1d.weight",     l.ple_conv1d, true, true);
             }
 
             want_res(p + "ffn_gate_inp.weight",       l.ffn_gate_inp, false);
@@ -343,15 +352,30 @@ public:
             }
         }
 
-        // Load all resident weights into Metal buffer via IOPool
+        // Load all resident weights into Metal buffer (widening F16/BF16 norms/biases/convs to F32)
         res = rt.buf_vm(res_bytes, true);
         if (!res) { err = "failed to allocate resident weights buffer"; return false; }
         std::vector<IOPool::Job> rjobs;
         rjobs.reserve(res_list.size());
-        for (const auto * ti : res_list) {
-            rjobs.push_back({gguf.fd_nocache, ti->file_off, ti->nbytes, (uint8_t *) res.contents + ti->buf_off, nullptr});
+        for (const auto & item : res_list) {
+            if (!item.to_f32) {
+                rjobs.push_back({gguf.fd_nocache, item.src_off, item.src_bytes, (uint8_t *) res.contents + item.dst->buf_off, nullptr});
+            }
         }
         if (!io.run_all(rjobs)) { err = "failed reading resident weights from GGUF"; return false; }
+        for (const auto & item : res_list) {
+            if (item.to_f32) {
+                std::vector<uint8_t> raw(item.src_bytes);
+                if (pread(gguf.fd_cached, raw.data(), item.src_bytes, (off_t) item.src_off) != (ssize_t) item.src_bytes) {
+                    err = "failed reading norm/bias tensor: " + item.dst->name;
+                    return false;
+                }
+                const auto to_f = ggml_get_type_traits(item.src_type)->to_float;
+                float * dst_f = (float *) ((uint8_t *) res.contents + item.dst->buf_off);
+                if (to_f) to_f(raw.data(), dst_f, item.n_elems);
+                else      memset(dst_f, 0, (size_t) item.n_elems * sizeof(float));
+            }
+        }
         if (opt.verbose) {
             fprintf(stderr, "smol: Qwen4 resident weights %.1f MiB (%zu tensors)\n",
                     (double) res_bytes / 1048576.0, res_list.size());
@@ -622,21 +646,37 @@ public:
             [enc dispatchThreadgroups:MTLSizeMake(T * hp.hc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar(enc);
 
+            const float inv_hc = 1.0f / (float) hp.hc;
             if (wdi.ok()) {
-                proj(enc, wdi, b_xn, 0, T, b_lo, 0);
+                // Packed [T, hc_low_rank + hc] -> split into b_lo (using b_gate as temp) & b_inj, both scaled by 1/hc!
+                proj(enc, wdi, b_xn, 0, T, b_gate, 0);
+                bar(enc);
+                struct { int32_t n0, n1, T; float s0, s1; } spa = {hp.hc_low_rank, hp.hc, T, inv_hc, inv_hc};
+                [enc setComputePipelineState:rt.pipe("smol_split_2d")];
+                [enc setBytes:&spa length:sizeof(spa) atIndex:0];
+                [enc setBuffer:b_gate offset:0 atIndex:1];
+                [enc setBuffer:b_lo   offset:0 atIndex:2];
+                [enc setBuffer:b_inj  offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(hp.hc_low_rank + hp.hc, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc);
             } else {
                 proj(enc, wd, b_xn, 0, T, b_lo, 0);
                 if (wi.ok()) proj(enc, wi, b_xn, 0, T, b_inj, 0);
+                bar(enc);
+                struct { int32_t n; float f0, f1; int32_t i0; } sa0 = {T * hp.hc_low_rank, inv_hc, 0, 0};
+                [enc setComputePipelineState:rt.pipe("smol_scale_inplace")];
+                [enc setBytes:&sa0 length:sizeof(sa0) atIndex:0];
+                [enc setBuffer:b_lo offset:0 atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(sa0.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (wi.ok()) {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa1 = {T * hp.hc, inv_hc, 0, 0};
+                    [enc setBytes:&sa1 length:sizeof(sa1) atIndex:0];
+                    [enc setBuffer:b_inj offset:0 atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(sa1.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar(enc);
             }
-            bar(enc);
-
-            const float inv_hc = 1.0f / (float) hp.hc;
-            struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.hc_low_rank, inv_hc, 0, 0};
-            [enc setComputePipelineState:rt.pipe("smol_scale_inplace")];
-            [enc setBytes:&sa length:sizeof(sa) atIndex:0];
-            [enc setBuffer:b_lo offset:0 atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(enc);
+            struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.hc_low_rank, 1.0f, 0, 0};
             [enc setComputePipelineState:rt.pipe("smol_silu_inplace")];
             [enc setBytes:&sa length:sizeof(sa) atIndex:0];
             [enc setBuffer:b_lo offset:0 atIndex:1];
@@ -725,11 +765,33 @@ public:
                     proj(enc, l.ssm_alpha, b_cur, 0, T, b_alpha, 0);
                 }
                 bar(enc);
+                if (l.wqkv_z.ok()) {
+                    // Split packed [T, conv_ch + ssm_d_inner] -> b_conv (temp qkv) & b_z, then copy into b_qkv
+                    struct { int32_t n0, n1, T; float s0, s1; } spa = {conv_ch, hp.ssm_d_inner, T, 1.0f, 1.0f};
+                    [enc setComputePipelineState:rt.pipe("smol_split_2d")];
+                    [enc setBytes:&spa length:sizeof(spa) atIndex:0];
+                    [enc setBuffer:b_qkv  offset:0 atIndex:1];
+                    [enc setBuffer:b_conv offset:0 atIndex:2];
+                    [enc setBuffer:b_z    offset:0 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(conv_ch + hp.ssm_d_inner, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (l.ssm_beta_alpha_cat.ok()) {
+                    struct { int32_t n0, n1, T; float s0, s1; } spa = {hp.ssm_dt_rank, hp.ssm_dt_rank, T, 1.0f, 1.0f};
+                    [enc setComputePipelineState:rt.pipe("smol_split_2d")];
+                    [enc setBytes:&spa length:sizeof(spa) atIndex:0];
+                    [enc setBuffer:b_beta  offset:0 atIndex:1];
+                    [enc setBuffer:b_q_gate offset:0 atIndex:2];
+                    [enc setBuffer:b_alpha offset:0 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(2 * hp.ssm_dt_rank, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (l.wqkv_z.ok() || l.ssm_beta_alpha_cat.ok()) bar(enc);
                 struct { int32_t C, K, T; } ca = {conv_ch, hp.ssm_d_conv, T};
                 [enc setComputePipelineState:rt.pipe("q4_gdn_conv_silu")];
                 [enc setBytes:&ca length:sizeof(ca) atIndex:0];
-                [enc setBuffer:b_qkv offset:0 atIndex:1]; [enc setBuffer:res offset:l.ssm_conv1d.buf_off atIndex:2];
-                [enc setBuffer:gdn_conv_st[il] offset:0 atIndex:3]; [enc setBuffer:b_conv offset:0 atIndex:4];
+                [enc setBuffer:(l.wqkv_z.ok() ? b_conv : b_qkv) offset:0 atIndex:1];
+                [enc setBuffer:res offset:l.ssm_conv1d.buf_off atIndex:2];
+                [enc setBuffer:gdn_conv_st[il] offset:0 atIndex:3];
+                [enc setBuffer:(l.wqkv_z.ok() ? b_qkv : b_conv) offset:0 atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(conv_ch, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(enc);
                 struct { int32_t nk, nv, D, conv_ch, T; float eps; } ga = {
@@ -737,7 +799,8 @@ public:
                 };
                 [enc setComputePipelineState:rt.pipe("q4_gdn_recurrence")];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:0];
-                [enc setBuffer:b_conv offset:0 atIndex:1]; [enc setBuffer:b_beta offset:0 atIndex:2];
+                [enc setBuffer:(l.wqkv_z.ok() ? b_qkv : b_conv) offset:0 atIndex:1];
+                [enc setBuffer:(l.ssm_beta_alpha_cat.ok() ? b_q_gate : b_beta) offset:0 atIndex:2];
                 [enc setBuffer:b_alpha offset:0 atIndex:3]; [enc setBuffer:res offset:l.ssm_dt.buf_off atIndex:4];
                 [enc setBuffer:res offset:l.ssm_a.buf_off atIndex:5]; [enc setBuffer:gdn_ssm_st[il] offset:0 atIndex:6];
                 [enc setBuffer:b_attn_out offset:0 atIndex:7];
