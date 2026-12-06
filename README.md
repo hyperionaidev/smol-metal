@@ -49,9 +49,12 @@ smol-metal/
 │   ├── smol_common.metal         # Shared RMSNorm, SwiGLU, MoE reduce
 │   ├── qwen4exp.metal            # Hyper-Connections, Gated DeltaNet, QSA + Q8_0 KV, Engram/PLE
 │   └── inkling2.metal            # Inkling-2-Mini Metal kernels
-└── tools/
-    ├── smol_inspect.cpp          # Inspects any GGUF: resident RAM vs MoE SSD vs Engram/PLE budget
-    └── smol_check.mm             # Unified prefill/decode benchmark harness
+├── tools/
+│   ├── smol_inspect.cpp          # Inspects any GGUF: resident RAM vs MoE SSD vs Engram/PLE budget
+│   ├── smol_check.mm             # Unified prefill/decode benchmark harness
+│   └── smol_server.mm            # OpenAI-compatible HTTP server (Qwen4 + Inkling, LibreChat-ready)
+└── legacy/
+    └── inkling-metal/            # Archived original Inkling-2-Mini engine, tools, scripts & LibreChat MCP configs moved from smolmaxxing
 ```
 
 ---

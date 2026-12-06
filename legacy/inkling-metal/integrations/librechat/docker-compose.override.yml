@@ -1,0 +1,32 @@
+services:
+  python-runner:
+    container_name: librechat-python-runner
+    build:
+      context: ./python-mcp
+    restart: always
+    mem_limit: 1g
+    cpus: 2
+    volumes:
+      - python-workspace:/workspace
+
+  web-runner:
+    container_name: librechat-web-runner
+    build:
+      context: ./web-mcp
+    restart: always
+    mem_limit: 512m
+    cpus: 1
+
+  api:
+    depends_on:
+      - mongodb
+      - rag_api
+      - python-runner
+      - web-runner
+    volumes:
+      - type: bind
+        source: ./librechat.yaml
+        target: /app/librechat.yaml
+
+volumes:
+  python-workspace:

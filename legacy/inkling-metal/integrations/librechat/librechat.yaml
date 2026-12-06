@@ -1,0 +1,216 @@
+version: 1.3.19
+cache: true
+
+interface:
+  customWelcome: 'Inkling-2-Mini · Local M1 (129.6 tok/s prefill · LaTeX · Python · Web)'
+  agents: true
+  prompts: true
+  bookmarks: true
+  multiConvo: true
+  memories: true
+  artifacts: true
+  mcpServers:
+    use: true
+    create: true
+
+memory:
+  disabled: true
+
+fileConfig:
+  serverFileSizeLimit: 50
+  avatarSizeLimit: 4
+  endpoints:
+    default:
+      fileLimit: 10
+      fileSizeLimit: 25
+      totalSizeLimit: 50
+      supportedMimeTypes:
+        - '^text/.*$'
+        - '^application/pdf$'
+        - '^application/json$'
+        - '^application/xml$'
+        - '^application/x-yaml$'
+        - '^application/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet$'
+        - '^application/vnd\.openxmlformats-officedocument\.wordprocessingml\.document$'
+
+mcpSettings:
+  allowedAddresses:
+    - 'python-runner:8095'
+    - 'web-runner:8096'
+
+mcpServers:
+  sandbox:
+    type: streamable-http
+    url: http://python-runner:8095/mcp
+    timeout: 120000
+    serverInstructions: >
+      You have an optional sandboxed Python 3.12 environment (numpy, pandas, matplotlib,
+      seaborn, scipy, sympy, pillow, pypdf, openpyxl) in /workspace. Calling plt.show()
+      renders charts automatically inline in chat. Use these tools ONLY when the user asks
+      to run code, plot data, process files, or numerically verify a calculation; answer
+      pure math derivations and conceptual questions directly without calling tools.
+  browse:
+    type: streamable-http
+    url: http://web-runner:8096/mcp
+    timeout: 60000
+    serverInstructions: >
+      You have live web search (DuckDuckGo) and webpage reading tools. Use search_web
+      when the user asks about current events, recent papers, libraries, or facts you need
+      to look up, and fetch_url to read specific pages or documentation. Always cite URLs.
+
+endpoints:
+  all:
+    titleTiming: final
+  agents:
+    recursionLimit: 50
+    maxRecursionLimit: 100
+    disableBuilder: false
+    capabilities:
+      - tools
+      - actions
+      - artifacts
+      - file_search
+      - chain
+  custom:
+    - name: 'Inkling'
+      apiKey: 'inkling-local'
+      baseURL: 'http://host.docker.internal:8080/v1'
+      models:
+        default:
+          - 'inkling-2-mini'
+          - 'inkling-2-mini-high'
+          - 'inkling-2-mini-nothink'
+        fetch: true
+      titleConvo: true
+      titleModel: 'inkling-2-mini-nothink'
+      modelDisplayLabel: 'Inkling-2-Mini (M1 8GB)'
+      addParams:
+        max_tokens: 8192
+      customParams:
+        defaultParamsEndpoint: 'openAI'
+        reasoningFormat: 'reasoning_effort'
+        reasoningKey: 'reasoning_content'
+        includeReasoningContent: true
+        includeReasoningHistory: true
+        paramDefinitions:
+          - key: 'reasoning_effort'
+            label: 'Thinking Effort'
+            description: 'Adjust Inkling-2-Mini thinking depth: none (off), minimal (0.1), low (0.2, fast default), medium (0.7), high (0.9), xhigh/max (0.99)'
+            type: 'enum'
+            component: 'slider'
+            default: 'low'
+            options:
+              - 'none'
+              - 'minimal'
+              - 'low'
+              - 'medium'
+              - 'high'
+              - 'xhigh'
+              - 'max'
+            columnSpan: 4
+      dropParams: ['user', 'frequency_penalty', 'presence_penalty']
+
+modelSpecs:
+  addedEndpoints:
+    - 'Inkling'
+  list:
+    - name: 'inkling-latex-python'
+      label: 'Inkling-2-Mini (LaTeX + Thinking)'
+      description: 'Clean rendered KaTeX LaTeX, adjustable Thinking Effort slider (default low), 8K max output, Artifacts & Python sandbox ready.'
+      softDefault: true
+      group: 'Inkling'
+      mcpServers:
+        - 'sandbox'
+      conversation_starters:
+        - 'Derive the Fourier transform from scratch in clean LaTeX'
+        - 'Plot a damped harmonic oscillator and its frequency spectrum in Python'
+        - 'Explain FlashAttention-2 tiling and memory complexity'
+      preset:
+        endpoint: 'Inkling'
+        model: 'inkling-2-mini'
+        reasoning_effort: 'low'
+        max_tokens: 8192
+        maxOutputTokens: 8192
+        promptPrefix: >
+          Format all mathematical expressions, equations, variables, and derivations in clean LaTeX
+          using $...$ for inline math and $$...$$ for display equations so they render cleanly.
+          Never wrap mathematical equations inside code blocks unless explicitly asked for raw LaTeX source.
+          Keep internal reasoning concise and always deliver a complete, well-structured final answer.
+          Only call the Python sandbox tool when code execution, plotting, or numerical verification is actually needed.
+    - name: 'inkling-web-research'
+      label: 'Inkling-2-Mini (Web Research + Python)'
+      description: 'Live zero-key DuckDuckGo web search, webpage reader, and Python sandbox with citations.'
+      group: 'Inkling'
+      mcpServers:
+        - 'browse'
+        - 'sandbox'
+      conversation_starters:
+        - 'Search the web for the latest Apple MLX release highlights and summarize with links'
+        - 'Look up the FlashAttention-3 paper on arXiv and explain the main ideas in LaTeX'
+      preset:
+        endpoint: 'Inkling'
+        model: 'inkling-2-mini'
+        reasoning_effort: 'low'
+        max_tokens: 8192
+        maxOutputTokens: 8192
+        promptPrefix: >
+          You are a thorough research assistant with live web search (DuckDuckGo), webpage reading,
+          and a Python 3.12 sandbox. Search when up-to-date facts, docs, or papers are needed,
+          verify key claims by reading source pages, always include clickable markdown citations,
+          and format math in clean LaTeX ($...$ / $$...$$).
+    - name: 'inkling-deep-math'
+      label: 'Inkling-2-Mini (Deep Math & Proofs)'
+      description: 'High reasoning effort for rigorous derivations, proofs, and optional symbolic sympy verification in LaTeX.'
+      group: 'Inkling'
+      mcpServers:
+        - 'sandbox'
+      conversation_starters:
+        - 'Prove the Cauchy-Schwarz inequality and show the equality condition in LaTeX'
+        - 'Derive the Euler-Lagrange equation from the principle of stationary action'
+      preset:
+        endpoint: 'Inkling'
+        model: 'inkling-2-mini-high'
+        reasoning_effort: 'high'
+        max_tokens: 8192
+        maxOutputTokens: 8192
+        promptPrefix: >
+          You are a rigorous mathematician and theoretical physicist.
+          Format all equations, symbols, and proofs in clean LaTeX using $...$ for inline math and $$...$$ for display equations.
+          State assumptions clearly, prove every non-trivial step, and use the Python sandbox with sympy/scipy only when symbolic or numerical verification strengthens the proof.
+    - name: 'inkling-python-analyst'
+      label: 'Inkling-2-Mini (Python Data Analyst)'
+      description: 'Writes & executes Python 3.12 (numpy, pandas, seaborn, scipy, sympy, pypdf, openpyxl) with automatic inline chart rendering.'
+      group: 'Inkling'
+      artifacts: true
+      mcpServers:
+        - 'sandbox'
+      conversation_starters:
+        - 'Run a Monte Carlo simulation of pi convergence and plot the error curve on a log-log chart'
+        - 'Compute and plot the Mandelbrot set in Python with matplotlib'
+      preset:
+        endpoint: 'Inkling'
+        model: 'inkling-2-mini'
+        reasoning_effort: 'low'
+        max_tokens: 8192
+        maxOutputTokens: 8192
+        promptPrefix: >
+          You are a Python scientific computing and data analysis assistant with a sandboxed Python 3.12 environment
+          (numpy, pandas, matplotlib, seaborn, scipy, sympy, pillow, pypdf, openpyxl).
+          Write and run Python code to compute answers, verify edge cases, and generate matplotlib/seaborn charts
+          (calling plt.show() renders figures automatically inline in chat).
+          Format mathematical formulas in clean LaTeX ($...$ / $$...$$).
+    - name: 'inkling-fast-nothink'
+      label: 'Inkling-2-Mini (Fast / No-Think)'
+      description: 'Zero thinking tokens — instant direct answers with LaTeX formatting and 8K max output.'
+      group: 'Inkling'
+      conversation_starters:
+        - 'Give me a crisp cheat sheet of common Laplace transforms in LaTeX'
+        - 'Write a clean Python one-liner to flatten nested lists'
+      preset:
+        endpoint: 'Inkling'
+        model: 'inkling-2-mini-nothink'
+        reasoning_effort: 'none'
+        max_tokens: 8192
+        maxOutputTokens: 8192
+        promptPrefix: >
+          Answer directly, clearly, and concisely. Format any mathematical expressions in clean LaTeX ($...$ / $$...$$).
