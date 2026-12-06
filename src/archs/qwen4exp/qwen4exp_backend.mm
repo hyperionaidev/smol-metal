@@ -140,11 +140,17 @@ public:
     id<MTLBuffer> b_wts = nil, b_rows = nil, b_logits = nil;
     id<MTLBuffer> b_sel_slots = nil, b_sel_wts = nil, b_miss_log = nil, b_hit_log = nil;
 
-    // 1-CB/token GPU-side routing + async E-core prefetcher
-    bool  gpu_route_en = !getenv("SMOL_GPU_ROUTE")   || atoi(getenv("SMOL_GPU_ROUTE")) != 0;
-    float cache_prior  = getenv("SMOL_CACHE_PRIOR")  ? (float) atof(getenv("SMOL_CACHE_PRIOR")) : 0.5f;
-    int   min_hits     = getenv("SMOL_MIN_HITS")     ? atoi(getenv("SMOL_MIN_HITS")) : 4;
-    int   pf_max       = getenv("SMOL_PREFETCH_MAX") ? atoi(getenv("SMOL_PREFETCH_MAX")) : 24;
+    // Decode routing modes:
+    //   SMOL_GPU_ROUTE=0: exact CPU routing (fetches all 8 experts, 0 drops)
+    //   SMOL_GPU_ROUTE=1: 1-CB pure-cached GPU routing (fastest ~21 tok/s, drops all misses)
+    //   SMOL_GPU_ROUTE=2 (default): ratio-gated hybrid routing (top-3 + dominant misses ALWAYS exact via MTLIO,
+    //                               only low-weight tail misses dropped & prefetched asynchronously!)
+    int   gpu_route_mode = getenv("SMOL_GPU_ROUTE")  ? atoi(getenv("SMOL_GPU_ROUTE")) : 2;
+    float cache_prior    = getenv("SMOL_CACHE_PRIOR") ? (float) atof(getenv("SMOL_CACHE_PRIOR")) : 0.15f;
+    float dom_ratio      = getenv("SMOL_DOM_RATIO")   ? (float) atof(getenv("SMOL_DOM_RATIO"))   : 0.35f;
+    int   exact_top      = getenv("SMOL_EXACT_TOP")   ? atoi(getenv("SMOL_EXACT_TOP"))           : 3;
+    int   min_hits       = getenv("SMOL_MIN_HITS")    ? atoi(getenv("SMOL_MIN_HITS"))            : 4;
+    int   pf_max         = getenv("SMOL_PREFETCH_MAX") ? atoi(getenv("SMOL_PREFETCH_MAX"))       : 24;
 
     struct StagedExp { int il, ex; std::vector<uint8_t> gu, up, dn; };
     std::thread pf_thread;
@@ -636,7 +642,7 @@ public:
         b_miss_log  = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
         b_hit_log   = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
 
-        if (gpu_route_en) start_prefetcher();
+        if (gpu_route_mode > 0) start_prefetcher();
         if (output.type == GGML_TYPE_Q3_K && cpu_lm_frac > 0.0f) {
             ev_lm = [rt.dev newSharedEvent];
             ev_lm.signaledValue = 0;
@@ -877,13 +883,18 @@ public:
                 default: return nullptr;
             }
         };
-        auto can_gpu_route = [&]() -> bool {
-            if (T != 1 || !gpu_route_en) return false;
-            // Require at least 1 cached expert in every group (warmed by prefill)
+        auto can_ind_moe = [&]() -> bool {
+            if (T != 1) return false;
             for (const auto & gr : ecache.groups) {
-                if (gr.slot_of.empty()) return false;
                 if (!gr.split_gu) return false;
                 if (!ind_mv_name(gr.gu_type) || !ind_mv_name(gr.up_type) || !ind_mv_name(gr.dn_type)) return false;
+            }
+            return true;
+        };
+        auto can_gpu_route = [&]() -> bool {
+            if (gpu_route_mode != 1 || !can_ind_moe()) return false;
+            for (const auto & gr : ecache.groups) {
+                if (gr.slot_of.empty()) return false;
             }
             return true;
         };
@@ -892,7 +903,9 @@ public:
         const double t_dr0 = now_s();
         drain_prefetched();
         const double t_dr1 = now_s();
-        const bool fast_1cb = can_gpu_route();
+        const bool fast_1cb   = can_gpu_route();
+        const bool hybrid_dec = (!fast_1cb && gpu_route_mode == 2 && can_ind_moe());
+        std::vector<std::pair<int, int>> hybrid_pf;
 
         id<MTLCommandBuffer> cb1 = fast_1cb ? [rt.queue commandBuffer] : nil;
         id<MTLComputeCommandEncoder> enc1 = fast_1cb ? new_enc(cb1) : nil;
@@ -1142,6 +1155,111 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
             st.n_cb++;
+
+            if (hybrid_dec && l.ffn_gate_inp.ok()) {
+                // Ratio-gated hybrid decode: top-3 + dominant misses ALWAYS exact via MTLIO->MTLSharedEvent;
+                // only low-weight tail misses (rank >= exact_top && w < dom_ratio * w_max) are dropped & prefetched!
+                const float * lg = (const float *) b_router.contents;
+                const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
+                int ord[256];
+                std::iota(ord, ord + hp.n_expert, 0);
+                std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert,
+                                  [&](int a, int b) {
+                                      const float sa = lg[a] + (smp[a] >= 0 ? cache_prior : 0.0f);
+                                      const float sb = lg[b] + (smp[b] >= 0 ? cache_prior : 0.0f);
+                                      return sa > sb;
+                                  });
+                float mx = lg[ord[0]];
+                for (int k = 1; k < hp.n_expert_used; ++k) if (lg[ord[k]] > mx) mx = lg[ord[k]];
+                float p[16];
+                for (int k = 0; k < hp.n_expert_used; ++k) p[k] = expf(lg[ord[k]] - mx);
+                const float p_max = *std::max_element(p, p + hp.n_expert_used);
+
+                int need_ex[16];
+                int need_k[16];
+                int n_need = 0;
+                int32_t * sel_sl = (int32_t *) b_sel_slots.contents;
+                float   * sel_wt = (float *)   b_sel_wts.contents;
+                for (int k = 0; k < hp.n_expert_used; ++k) {
+                    const int ex = ord[k];
+                    const int sl = smp[ex];
+                    if (sl >= 0) {
+                        sel_sl[k] = sl;
+                        ecache.touch_hit(il, ex);
+                        st.hits++;
+                    } else if (k < exact_top || p[k] >= dom_ratio * p_max) {
+                        need_ex[n_need] = ex;
+                        need_k[n_need]  = k;
+                        n_need++;
+                        sel_sl[k] = -1;
+                    } else {
+                        sel_sl[k] = -1;
+                        st.misses++;
+                        if ((int) hybrid_pf.size() < pf_max) hybrid_pf.push_back({il, ex});
+                    }
+                }
+
+                uint64_t io_ev = 0;
+                id<MTLIOCommandBuffer> io_cb = nil;
+                if (n_need > 0) {
+                    int32_t fetched_sl[16];
+                    ecache.fetch(rt, io, gguf.fd_nocache, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
+                    for (int j = 0; j < n_need; ++j) sel_sl[need_k[j]] = fetched_sl[j];
+                }
+
+                float sum = 0.0f;
+                for (int k = 0; k < hp.n_expert_used; ++k) if (sel_sl[k] >= 0) sum += p[k];
+                const float inv = (sum > 0.0f) ? (hp.exp_w_scale / sum) : 0.0f;
+                for (int k = 0; k < hp.n_expert_used; ++k) sel_wt[k] = (sel_sl[k] >= 0) ? (p[k] * inv) : 0.0f;
+
+                id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
+                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
+                id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
+                const auto & gr = ecache.groups[ecache.layers[il].group];
+                proj_ind(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu);
+                proj_ind(enc2, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, gr.up_bytes, b_cur, 0, b_up);
+                if (l.has_shexp) {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_shexp, 0, 0, 0};
+                    [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc2 setBuffer:b_shexp_g offset:0 atIndex:1];
+                    [enc2 setBuffer:b_shexp_u offset:0 atIndex:2];
+                    [enc2 setBuffer:b_shexp_h offset:0 atIndex:3];
+                    [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar(enc2);
+                {
+                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_expert_used * hp.n_ff_exp, 0, 0, 0};
+                    [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                    [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                    [enc2 setBuffer:b_gu offset:0 atIndex:1];
+                    [enc2 setBuffer:b_up offset:0 atIndex:2];
+                    [enc2 setBuffer:b_h  offset:0 atIndex:3];
+                    [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (l.has_shexp) proj(enc2, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                bar(enc2);
+                proj_ind(enc2, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, gr.dn_bytes,
+                         b_h, (size_t) hp.n_ff_exp * sizeof(float), b_y);
+                bar(enc2);
+                struct { int32_t n_embd, topk, has_shexp; } ria = {hp.n_embd, hp.n_expert_used, l.has_shexp ? 1 : 0};
+                [enc2 setComputePipelineState:rt.pipe("q4_moe_reduce_ind")];
+                [enc2 setBytes:&ria length:sizeof(ria) atIndex:0];
+                [enc2 setBuffer:b_y         offset:0 atIndex:1];
+                [enc2 setBuffer:b_sel_slots offset:0 atIndex:2];
+                [enc2 setBuffer:b_sel_wts   offset:0 atIndex:3];
+                [enc2 setBuffer:b_shexp_o   offset:0 atIndex:4];
+                [enc2 setBuffer:b_shexp_s   offset:0 atIndex:5];
+                [enc2 setBuffer:b_moe       offset:0 atIndex:6];
+                [enc2 dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(enc2);
+                run_hc_combine(enc2, b_moe);
+                [enc2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                st.n_cb++;
+                continue;
+            }
 
             // CPU top-8 softmax routing + SSD ExpertCache fetch (MTLIO->MTLSharedEvent!)
             if (l.ffn_gate_inp.ok()) {
@@ -1403,14 +1521,43 @@ public:
                 pf_cv.notify_one();
             }
         } else if (want_logits) {
+            const bool do_cpu_lm = (T == 1) && output.type == GGML_TYPE_Q3_K && ev_lm && cpu_lm_frac > 0.0f;
             id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
             run_hc_mix(enc, hc_head_norm, hc_head_down, hc_head_up, TensorInfo{}, TensorInfo{});
-            proj(enc, output, b_cur, (size_t) (T - 1) * hp.n_embd * sizeof(float), 1, b_logits, 0);
+            int r_split = hp.n_vocab;
+            uint64_t lm_ev = 0;
+            if (do_cpu_lm) {
+                r_split = (int) ((float) hp.n_vocab * (1.0f - cpu_lm_frac));
+                r_split = (r_split + 63) & ~63;
+                r_split = std::clamp(r_split, 64, hp.n_vocab - 64);
+                [enc endEncoding];
+                lm_ev = ++ev_lm_seq;
+                [cb encodeSignalEvent:ev_lm value:lm_ev];
+                enc = new_enc(cb);
+                rt.proj_ggml(enc, output.type, output.ne[0], r_split, res, output.buf_off, b_cur, 0, 1, b_logits, 0);
+                st.n_disp++;
+            } else {
+                proj(enc, output, b_cur, (size_t) (T - 1) * hp.n_embd * sizeof(float), 1, b_logits, 0);
+            }
             [enc endEncoding];
             [cb commit];
+            if (do_cpu_lm) {
+                while (ev_lm.signaledValue < lm_ev) std::this_thread::yield();
+                cpu_pool.run_q3k_lm_slice(
+                    (const uint8_t *) res.contents + output.buf_off,
+                    output.row_bytes, hp.n_embd, r_split, hp.n_vocab,
+                    (const float *) b_cur.contents, 0.0f, (float *) b_logits.contents, true);
+            }
             [cb waitUntilCompleted];
             st.n_cb++;
+            if (hybrid_dec && !hybrid_pf.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_req.swap(hybrid_pf);
+                }
+                pf_cv.notify_one();
+            }
         }
 
         tok_history.insert(tok_history.end(), tokens, tokens + T);

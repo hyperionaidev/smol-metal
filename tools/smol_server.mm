@@ -1149,10 +1149,11 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         } else {
             const bool is_nothink_model = (resp_model.size() >= 8 && resp_model.compare(resp_model.size() - 8, 8, "-nothink") == 0);
             const bool is_short_side = (prompt_tokens.size() < 256 && prompt_tokens.size() * 2 < st.cached_tokens.size());
+            const bool is_utility_nothink = is_nothink_model && (prompt_tokens.size() < 256);
             const bool should_preserve = !st.cached_tokens.empty() &&
                                          st.cached_tokens.size() == (size_t) st.eng.pos() &&
                                          st.cached_tokens.size() >= 64 &&
-                                         (is_nothink_model || is_short_side);
+                                         (is_utility_nothink || is_short_side);
             if (should_preserve) {
                 st.eng.save_state(kv_guard.snap);
                 kv_guard.saved_tokens = st.cached_tokens;
@@ -1172,7 +1173,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 st.cached_tokens.clear();
                 // Check if this prompt has a substantial system+tool prefix before first user turn to checkpoint
                 size_t u_pos = std::string::npos;
-                if (!is_nothink_model) {
+                if (!is_utility_nothink) {
                     u_pos = prompt_text.find("<|message_user|>");
                     if (u_pos == std::string::npos) u_pos = prompt_text.find("<|im_start|>user\n");
                 }
@@ -1826,7 +1827,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     } else if (completion_tokens >= think_cap) {
                         force_transition_to_text(true, "think_budget");
                     }
-                } else if (detect_repeat_loop(gen_toks, 6)) {
+                } else if (detect_repeat_loop(gen_toks, 4)) {
                     finish_reason = "stop";
                     keep_going = false;
                 }
