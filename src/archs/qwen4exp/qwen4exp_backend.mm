@@ -157,7 +157,10 @@ public:
         auto k = [&](const std::string & suffix) { return arch + "." + suffix; };
 
         hp.n_embd        = (int) gguf.get_u32(k("embedding_length"), 2048);
-        hp.n_layer       = (int) gguf.get_u32(k("block_count"), 40);
+        const int block_count = (int) gguf.get_u32(k("block_count"), 40);
+        const int nextn_layers = (int) gguf.get_u32(k("nextn_predict_layers"), 0);
+        hp.n_layer = block_count - nextn_layers;
+        if (hp.n_layer <= 0) hp.n_layer = block_count;
         hp.n_head        = (int) gguf.get_u32(k("attention.head_count"), 16);
         hp.n_head_kv     = (int) gguf.get_u32(k("attention.head_count_kv"), 2);
         hp.head_dim      = (int) gguf.get_u32(k("attention.key_length"), 256);
@@ -191,7 +194,8 @@ public:
             hp.ple_ngram_size  = (int) gguf.get_u32(k("ple.ngram_size"), 3);
             hp.ple_heads_per   = (int) gguf.get_u32(k("ple.heads_per_ngram"), 8);
             hp.ple_n_heads     = (hp.ple_ngram_size - 1) * hp.ple_heads_per;
-            hp.ple_head_dim    = (int) gguf.get_u32(k("embedding_length_per_layer"), 128);
+            hp.ple_head_dim    = (int) gguf.get_u32(k("embedding_length_per_layer_input"),
+                                       gguf.get_u32(k("embedding_length_per_layer"), 128));
             hp.ple_conv_kernel = (int) gguf.get_u32(k("ple.conv_kernel"), 4);
             hp.ple_eos_id      = (int) gguf.get_u32(k("ple.eos_token_id"), 151645);
             hp.ple_multipliers = gguf.get_u64_arr(k("ple.layer_multipliers"));
@@ -229,8 +233,9 @@ public:
         }
 
         // Collect resident tensors into a single page-aligned Metal buffer
-        // Any 1D/norm/bias/conv1d/ssm_a tensor stored as F16/BF16 is automatically widened to F32 on load.
-        struct ResLoadItem { TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes; int64_t n_elems; bool to_f32; };
+        // Any 1D/norm/bias/conv1d/ssm_a tensor stored as F16/BF16 is widened to F32 on load;
+        // any 2D BF16 projection (e.g. output_hc_down/up) is converted to F16 on load for Metal F16 mat-vec/mat-mat.
+        struct ResLoadItem { TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes; int64_t n_elems; int conv_mode; }; // 0=raw, 1=to_f32, 2=bf16_to_f16
         std::vector<ResLoadItem> res_list;
         size_t res_bytes = 0;
         auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false, bool force_f32 = false) -> bool {
@@ -242,21 +247,27 @@ public:
             dst = *ti;
             dst.resident = true;
             const int64_t ne_tot = ti->ne[0] * ti->ne[1] * ti->ne[2] * ti->ne[3];
-            const bool need_conv = force_f32 && (ti->type != GGML_TYPE_F32);
-            if (need_conv) {
+            int cmode = 0;
+            if (force_f32 && ti->type != GGML_TYPE_F32) {
+                cmode         = 1;
                 dst.type      = GGML_TYPE_F32;
                 dst.nbytes    = (size_t) ne_tot * sizeof(float);
                 dst.row_bytes = (size_t) ti->ne[0] * sizeof(float);
+            } else if (!force_f32 && ti->type == GGML_TYPE_BF16) {
+                cmode         = 2;
+                dst.type      = GGML_TYPE_F16;
+                dst.nbytes    = (size_t) ne_tot * sizeof(ggml_fp16_t);
+                dst.row_bytes = (size_t) ti->ne[0] * sizeof(ggml_fp16_t);
             }
             dst.buf_off = (res_bytes + 255u) & ~255u;
             res_bytes = dst.buf_off + dst.nbytes;
-            res_list.push_back({&dst, ti->type, ti->file_off, ti->nbytes, ne_tot, need_conv});
+            res_list.push_back({&dst, ti->type, ti->file_off, ti->nbytes, ne_tot, cmode});
             return true;
         };
 
-        if (!want_res("hc_head_norm.weight", hc_head_norm, true, true)) return false;
-        if (!want_res("hc_head_down.weight", hc_head_down, true)) return false;
-        if (!want_res("hc_head_up.weight",   hc_head_up,   true)) return false;
+        if (!want_res("output_hc_norm.weight", hc_head_norm, true, true)) return false;
+        if (!want_res("output_hc_down.weight", hc_head_down, true)) return false;
+        if (!want_res("output_hc_up.weight",   hc_head_up,   true)) return false;
         if (!want_res("output.weight",       output,       false)) return false;
         if (!output.ok()) {
             // Tied embeddings: load token_embd as resident output head
@@ -296,7 +307,8 @@ public:
                 want_res(p + "ssm_conv1d.weight",         l.ssm_conv1d, true, true);
                 want_res(p + "ssm_dt.bias",               l.ssm_dt, true, true);
                 want_res(p + "ssm_a",                     l.ssm_a, true, true);
-                want_res(p + "ssm_beta_alpha_cat.weight", l.ssm_beta_alpha_cat, false);
+                want_res(p + "ssm_beta_alpha.weight", l.ssm_beta_alpha_cat, false);
+                if (!l.ssm_beta_alpha_cat.ok()) want_res(p + "ssm_beta_alpha_cat.weight", l.ssm_beta_alpha_cat, false);
                 if (!l.ssm_beta_alpha_cat.ok()) {
                     want_res(p + "ssm_beta.weight",       l.ssm_beta, true);
                     want_res(p + "ssm_alpha.weight",      l.ssm_alpha, true);
@@ -344,6 +356,7 @@ public:
                     ed.gu_off   = t_gu->file_off;
                 } else {
                     ed.gu_type  = t_g->type;
+                    ed.up_type  = t_u->type;
                     ed.gu_bytes = t_g->nbytes / (size_t) hp.n_expert;
                     ed.gu_off   = t_g->file_off;
                     ed.up_bytes = t_u->nbytes / (size_t) hp.n_expert;
@@ -352,28 +365,35 @@ public:
             }
         }
 
-        // Load all resident weights into Metal buffer (widening F16/BF16 norms/biases/convs to F32)
+        // Load all resident weights into Metal buffer (widening norms to F32 and converting BF16 projections to F16)
         res = rt.buf_vm(res_bytes, true);
         if (!res) { err = "failed to allocate resident weights buffer"; return false; }
         std::vector<IOPool::Job> rjobs;
         rjobs.reserve(res_list.size());
         for (const auto & item : res_list) {
-            if (!item.to_f32) {
+            if (item.conv_mode == 0) {
                 rjobs.push_back({gguf.fd_nocache, item.src_off, item.src_bytes, (uint8_t *) res.contents + item.dst->buf_off, nullptr});
             }
         }
         if (!io.run_all(rjobs)) { err = "failed reading resident weights from GGUF"; return false; }
         for (const auto & item : res_list) {
-            if (item.to_f32) {
+            if (item.conv_mode != 0) {
                 std::vector<uint8_t> raw(item.src_bytes);
                 if (pread(gguf.fd_cached, raw.data(), item.src_bytes, (off_t) item.src_off) != (ssize_t) item.src_bytes) {
-                    err = "failed reading norm/bias tensor: " + item.dst->name;
+                    err = "failed reading converted tensor: " + item.dst->name;
                     return false;
                 }
                 const auto to_f = ggml_get_type_traits(item.src_type)->to_float;
-                float * dst_f = (float *) ((uint8_t *) res.contents + item.dst->buf_off);
-                if (to_f) to_f(raw.data(), dst_f, item.n_elems);
-                else      memset(dst_f, 0, (size_t) item.n_elems * sizeof(float));
+                if (item.conv_mode == 1) {
+                    float * dst_f = (float *) ((uint8_t *) res.contents + item.dst->buf_off);
+                    if (to_f) to_f(raw.data(), dst_f, item.n_elems);
+                    else      memset(dst_f, 0, (size_t) item.n_elems * sizeof(float));
+                } else if (item.conv_mode == 2) {
+                    std::vector<float> tmp((size_t) item.n_elems);
+                    if (to_f) to_f(raw.data(), tmp.data(), item.n_elems);
+                    ggml_fp16_t * dst_h = (ggml_fp16_t *) ((uint8_t *) res.contents + item.dst->buf_off);
+                    ggml_fp32_to_fp16_row(tmp.data(), dst_h, item.n_elems);
+                }
             }
         }
         if (opt.verbose) {
@@ -542,32 +562,7 @@ public:
     void proj(id<MTLComputeCommandEncoder> enc, const TensorInfo & w,
               id<MTLBuffer> in_buf, size_t in_off, int T,
               id<MTLBuffer> out_buf, size_t out_off) {
-        const char * kname = MetalRuntime::ggml_mv_name(w.type);
-        if (!kname) {
-            fprintf(stderr, "smol: unsupported tensor type %s for %s\n", ggml_type_name(w.type), w.name.c_str());
-            abort();
-        }
-        struct {
-            int32_t ne00, ne01, ne02;
-            uint64_t nb00, nb01, nb02, nb03;
-            int32_t ne10, ne11, ne12;
-            uint64_t nb10, nb11, nb12, nb13;
-            int32_t ne0, ne1, r2, r3;
-        } a = {
-            (int32_t) w.ne[0], (int32_t) w.ne[1], 1,
-            ggml_type_size(w.type), w.row_bytes, w.nbytes, w.nbytes,
-            (int32_t) w.ne[0], T, 1,
-            4, (uint64_t) w.ne[0] * 4, (uint64_t) w.ne[0] * T * 4, (uint64_t) w.ne[0] * T * 4,
-            (int32_t) w.ne[1], T, 1, 1
-        };
-        [enc setComputePipelineState:rt.pipe(kname)];
-        [enc setBytes:&a length:sizeof(a) atIndex:0];
-        [enc setBuffer:res offset:w.buf_off atIndex:1];
-        [enc setBuffer:in_buf offset:in_off atIndex:2];
-        [enc setBuffer:out_buf offset:out_off atIndex:3];
-        const int nr0 = (w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16 || w.type == GGML_TYPE_BF16) ? 4 : 4;
-        [enc dispatchThreadgroups:MTLSizeMake((w.ne[1] + nr0 - 1) / nr0, T, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        rt.proj_ggml(enc, w.type, w.ne[0], w.ne[1], res, w.buf_off, in_buf, in_off, T, out_buf, out_off);
         st.n_disp++;
     }
 
@@ -918,26 +913,7 @@ public:
                 auto proj_bank = [&](id<MTLComputeCommandEncoder> e2, ggml_type wt, int ne00, int ne01,
                                      id<MTLBuffer> wbank, size_t woff, id<MTLBuffer> inb, size_t inoff,
                                      int ne, id<MTLBuffer> outb, size_t outoff) {
-                    const char * kn = MetalRuntime::ggml_mv_name(wt);
-                    if (!kn) return;
-                    const size_t rb = ggml_row_size(wt, ne00);
-                    struct {
-                        int32_t ne00, ne01, ne02;
-                        uint64_t nb00, nb01, nb02, nb03;
-                        int32_t ne10, ne11, ne12;
-                        uint64_t nb10, nb11, nb12, nb13;
-                        int32_t ne0, ne1, r2, r3;
-                    } a = {
-                        ne00, ne01, 1, ggml_type_size(wt), rb, rb * (size_t) ne01, rb * (size_t) ne01,
-                        ne00, ne, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * ne * 4, (uint64_t) ne00 * ne * 4,
-                        ne01, ne, 1, 1
-                    };
-                    [e2 setComputePipelineState:rt.pipe(kn)];
-                    [e2 setBytes:&a length:sizeof(a) atIndex:0];
-                    [e2 setBuffer:wbank offset:woff atIndex:1];
-                    [e2 setBuffer:inb offset:inoff atIndex:2];
-                    [e2 setBuffer:outb offset:outoff atIndex:3];
-                    [e2 dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, ne, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    rt.proj_ggml(e2, wt, ne00, ne01, wbank, woff, inb, inoff, ne, outb, outoff);
                     st.n_disp++;
                 };
 
@@ -950,7 +926,7 @@ public:
                     if (gr.split_gu) {
                         proj_bank(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes,
                                   b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_gu, (size_t) r0 * hp.n_ff_exp * 4);
-                        proj_bank(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, sl * gr.up_bytes,
+                        proj_bank(enc2, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, sl * gr.up_bytes,
                                   b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_up, (size_t) r0 * hp.n_ff_exp * 4);
                     } else {
                         proj_bank(enc2, gr.gu_type, hp.n_embd, 2 * hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes,
@@ -995,6 +971,7 @@ public:
                     bar(enc2);
                     proj(enc2, l.ffn_down_shexp, b_shexp_h, 0, T, b_shexp_o, 0);
                 }
+                bar(enc2);
                 struct { int32_t n_embd, topk, T, has_shexp; } mra = {hp.n_embd, hp.n_expert_used, T, l.has_shexp ? 1 : 0};
                 [enc2 setComputePipelineState:rt.pipe("smol_moe_reduce")];
                 [enc2 setBytes:&mra length:sizeof(mra) atIndex:0];

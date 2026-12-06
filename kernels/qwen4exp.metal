@@ -105,7 +105,7 @@ kernel void q4_gdn_recurrence(
     const int hv = (int) tg;
     const int d  = (int) tid;
     const int D  = a.head_dim; // 128
-    const int hk = hv / (a.n_v_heads / a.n_k_heads);
+    const int hk = hv % a.n_k_heads;
     const int k_off = a.n_k_heads * D;
     const int v_off = 2 * a.n_k_heads * D;
     const float q_scale = rsqrt((float) D);

@@ -23,11 +23,13 @@ struct ExpertLayerDesc {
     uint64_t  up_off = 0;             // non-zero if ffn_gate_exps & ffn_up_exps are separate tensors
     size_t    gu_bytes = 0, up_bytes = 0, dn_bytes = 0;
     ggml_type gu_type = GGML_TYPE_Q4_K;
+    ggml_type up_type = GGML_TYPE_Q4_K;
     ggml_type dn_type = GGML_TYPE_Q4_K;
 };
 
 struct ExpertGroup {
     ggml_type gu_type = GGML_TYPE_Q4_K;
+    ggml_type up_type = GGML_TYPE_Q4_K;
     ggml_type dn_type = GGML_TYPE_Q4_K;
     bool      split_gu = false;       // true when gate & up are separate tensors
     size_t    gu_bytes = 0, up_bytes = 0, dn_bytes = 0, stride = 0;
@@ -65,7 +67,7 @@ public:
             auto & d = layers[il];
             int found = -1;
             for (size_t g = 0; g < groups.size(); ++g) {
-                if (groups[g].gu_type == d.gu_type && groups[g].dn_type == d.dn_type &&
+                if (groups[g].gu_type == d.gu_type && groups[g].up_type == d.up_type && groups[g].dn_type == d.dn_type &&
                     groups[g].gu_bytes == d.gu_bytes && groups[g].up_bytes == d.up_bytes &&
                     groups[g].dn_bytes == d.dn_bytes) {
                     found = (int) g;
@@ -75,6 +77,7 @@ public:
             if (found < 0) {
                 ExpertGroup gr;
                 gr.gu_type  = d.gu_type;
+                gr.up_type  = d.up_type;
                 gr.dn_type  = d.dn_type;
                 gr.split_gu = (d.up_bytes > 0);
                 gr.gu_bytes = d.gu_bytes;

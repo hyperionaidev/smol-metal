@@ -200,6 +200,7 @@ struct MetalRuntime {
         const double t0 = now_s();
         MTLCompileOptions * copts = [MTLCompileOptions new];
         copts.fastMathEnabled = YES;
+        copts.preprocessorMacros = @{@"GGML_METAL_EMBED_LIBRARY": @"1"};
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:copts error:&e];
         if (!lib) {
             err = std::string("Metal shader compile failed: ") + (e ? e.localizedDescription.UTF8String : "unknown");
@@ -243,33 +244,137 @@ struct MetalRuntime {
         return ps;
     }
 
-    // ggml flattened mat-vec / mat-mat kernel name helper (matches ggml_mv.metal)
-    static const char * ggml_mv_name(ggml_type t) {
+    static constexpr int FC_MUL_MV = 600;
+    static constexpr int FC_MUL_MM = 700;
+
+    struct MVParams { int nsg, nr0; size_t smem; bool row_grid; const char * suffix; };
+
+    static MVParams mv_params(ggml_type t, int64_t ne00) {
         switch (t) {
-            case GGML_TYPE_F32:     return "kernel_mul_mv_f32_f32";
-            case GGML_TYPE_F16:     return "kernel_mul_mv_f16_f32";
-            case GGML_TYPE_BF16:    return "kernel_mul_mv_bf16_f32";
-            case GGML_TYPE_Q4_0:    return "kernel_mul_mv_q4_0_f32";
-            case GGML_TYPE_Q4_1:    return "kernel_mul_mv_q4_1_f32";
-            case GGML_TYPE_Q5_0:    return "kernel_mul_mv_q5_0_f32";
-            case GGML_TYPE_Q5_1:    return "kernel_mul_mv_q5_1_f32";
-            case GGML_TYPE_Q8_0:    return "kernel_mul_mv_q8_0_f32";
-            case GGML_TYPE_Q2_K:    return "kernel_mul_mv_q2_K_f32";
-            case GGML_TYPE_Q3_K:    return "kernel_mul_mv_q3_K_f32";
-            case GGML_TYPE_Q4_K:    return "kernel_mul_mv_q4_K_f32";
-            case GGML_TYPE_Q5_K:    return "kernel_mul_mv_q5_K_f32";
-            case GGML_TYPE_Q6_K:    return "kernel_mul_mv_q6_K_f32";
-            case GGML_TYPE_IQ2_XXS: return "kernel_mul_mv_iq2_xxs_f32";
-            case GGML_TYPE_IQ2_XS:  return "kernel_mul_mv_iq2_xs_f32";
-            case GGML_TYPE_IQ3_XXS: return "kernel_mul_mv_iq3_xxs_f32";
-            case GGML_TYPE_IQ1_S:   return "kernel_mul_mv_iq1_s_f32";
-            case GGML_TYPE_IQ4_NL:  return "kernel_mul_mv_iq4_nl_f32";
-            case GGML_TYPE_IQ3_S:   return "kernel_mul_mv_iq3_s_f32";
-            case GGML_TYPE_IQ2_S:   return "kernel_mul_mv_iq2_s_f32";
-            case GGML_TYPE_IQ4_XS:  return "kernel_mul_mv_iq4_xs_f32";
-            case GGML_TYPE_IQ1_M:   return "kernel_mul_mv_iq1_m_f32";
-            default:                return nullptr;
+            case GGML_TYPE_F32:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+            case GGML_TYPE_F16:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
+            case GGML_TYPE_BF16:    return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  ""};
+            case GGML_TYPE_Q8_0:    return {4, 2, 32 * 4 * 2, true,  ""};
+            case GGML_TYPE_Q4_0:    return {2, 4, 0,          false, ""};
+            case GGML_TYPE_Q4_1:    return {2, 4, 0,          false, ""};
+            case GGML_TYPE_Q5_0:    return {2, 4, 0,          false, ""};
+            case GGML_TYPE_Q5_1:    return {2, 4, 0,          false, ""};
+            case GGML_TYPE_Q2_0:    return {2, 8, 0,          false, ""};
+            case GGML_TYPE_Q2_K:    return {2, 4, 0,          false, ""};
+            case GGML_TYPE_Q3_K:    return {2, 2, 0,          false, ""};
+            case GGML_TYPE_Q4_K:    return {2, 2, 0,          false, ""};
+            case GGML_TYPE_Q5_K:    return {2, 1, 0,          false, ""};
+            case GGML_TYPE_Q6_K:    return {2, 2, 0,          false, ""};
+            case GGML_TYPE_IQ1_S:   return {2, 4, 0,          false, ""};
+            case GGML_TYPE_IQ1_M:   return {2, 4, 0,          false, ""};
+            case GGML_TYPE_IQ2_XXS: return {2, 4, 256 * 8 + 128, false, ""};
+            case GGML_TYPE_IQ2_XS:  return {2, 4, 512 * 8 + 128, false, ""};
+            case GGML_TYPE_IQ2_S:   return {2, 4, 0,          false, ""};
+            case GGML_TYPE_IQ3_XXS: return {2, 4, 256 * 4 + 128, false, ""};
+            case GGML_TYPE_IQ3_S:   return {2, 4, 512 * 4,    false, ""};
+            case GGML_TYPE_IQ4_NL:  return {2, 2, 32 * 4,     false, ""};
+            case GGML_TYPE_IQ4_XS:  return {2, 2, 32 * 4,     false, ""};
+            default:
+                fprintf(stderr, "smol: unsupported ggml_type %s for mat-vec\n", ggml_type_name(t));
+                abort();
         }
+    }
+
+    id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
+        const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix;
+        const std::string key = fn + "|mv|" + std::to_string(nsg);
+        auto it = pso.find(key);
+        if (it != pso.end()) return it->second;
+        MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+        int16_t v_nsg = (int16_t) nsg, one = 1;
+        bool v_split = false;
+        [cv setConstantValue:&v_nsg   type:MTLDataTypeShort atIndex:FC_MUL_MV + 0];
+        [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 2];
+        [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 3];
+        [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 4];
+        [cv setConstantValue:&v_split type:MTLDataTypeBool  atIndex:FC_MUL_MV + 5];
+        NSError * e = nil;
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()] constantValues:cv error:&e];
+        if (!f) {
+            fprintf(stderr, "smol: missing MV kernel '%s': %s\n", fn.c_str(), e ? e.localizedDescription.UTF8String : "");
+            abort();
+        }
+        id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:f error:&e];
+        if (!ps) {
+            fprintf(stderr, "smol: MV pipeline '%s' failed: %s\n", fn.c_str(), e ? e.localizedDescription.UTF8String : "");
+            abort();
+        }
+        pso[key] = ps;
+        return ps;
+    }
+
+    id<MTLComputePipelineState> pipe_mm(ggml_type t, bool bci, bool bco) {
+        const std::string fn = std::string("kernel_mul_mm_") + ggml_type_name(t) + "_f32";
+        const std::string key = fn + "|mm|" + (bci ? "1" : "0") + (bco ? "1" : "0");
+        auto it = pso.find(key);
+        if (it != pso.end()) return it->second;
+        MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+        int16_t one = 1;
+        [cv setConstantValue:&bci type:MTLDataTypeBool  atIndex:FC_MUL_MM + 0];
+        [cv setConstantValue:&bco type:MTLDataTypeBool  atIndex:FC_MUL_MM + 1];
+        for (int i = 2; i <= 5; ++i) [cv setConstantValue:&one type:MTLDataTypeShort atIndex:FC_MUL_MM + i];
+        NSError * e = nil;
+        id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()] constantValues:cv error:&e];
+        if (!f) return nil; // caller falls back to batched mv
+        id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:f error:&e];
+        if (!ps) return nil;
+        pso[key] = ps;
+        return ps;
+    }
+
+    // Unified ggml Metal mat-vec (T==1 or small) / mat-mat (T>=8) dispatcher.
+    void proj_ggml(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01,
+                   id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff,
+                   int T, id<MTLBuffer> yb, size_t yoff) {
+        const size_t row = ggml_row_size(t, ne00);
+        if (T >= 8 && t != GGML_TYPE_IQ1_M) {
+            const bool bci = (ne00 % 32) != 0;
+            const bool bco = (ne01 % 64) != 0 || (T % 32) != 0;
+            id<MTLComputePipelineState> ps_mm = pipe_mm(t, bci, bco);
+            if (ps_mm) {
+                struct {
+                    int32_t ne00, ne02; uint64_t nb01, nb02, nb03;
+                    int32_t ne12; uint64_t nb10, nb11, nb12, nb13;
+                    int32_t ne0, ne1; int16_t r2, r3;
+                } a = {
+                    (int32_t) ne00, 1, row, row * (size_t) ne01, row * (size_t) ne01,
+                    1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
+                    (int32_t) ne01, T, 1, 1
+                };
+                [enc setComputePipelineState:ps_mm];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:wb offset:woff atIndex:1];
+                [enc setBuffer:xb offset:xoff atIndex:2];
+                [enc setBuffer:yb offset:yoff atIndex:3];
+                [enc setThreadgroupMemoryLength:(bco ? 8192 : 6144) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (ne01 + 63) / 64, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                return;
+            }
+        }
+        const MVParams p = mv_params(t, ne00);
+        struct {
+            int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03;
+            int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13;
+            int32_t ne0, ne1, nr0; int16_t r2, r3;
+        } a = {
+            (int32_t) ne00, (int32_t) ne01, 1, ggml_type_size(t), row, row * (size_t) ne01, row * (size_t) ne01,
+            (int32_t) ne00, T, 1, 4, (uint64_t) ne00 * 4, (uint64_t) ne00 * T * 4, (uint64_t) ne00 * T * 4,
+            (int32_t) ne01, T, p.nr0, 1, 1
+        };
+        [enc setComputePipelineState:pipe_mv(t, p.nsg, p.suffix)];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:wb offset:woff atIndex:1];
+        [enc setBuffer:xb offset:xoff atIndex:2];
+        [enc setBuffer:yb offset:yoff atIndex:3];
+        if (p.smem) [enc setThreadgroupMemoryLength:((p.smem + 15u) & ~15u) atIndex:0];
+        const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
+        [enc dispatchThreadgroups:MTLSizeMake(ng, T, 1) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
     }
 };
 

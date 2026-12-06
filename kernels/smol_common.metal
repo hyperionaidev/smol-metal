@@ -12,7 +12,9 @@ static inline float smol_tg_sum(float v, threadgroup float * sh, ushort tiisg, u
         if (tiisg == 0) sh[0] = a;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sh[0];
+    const float res = sh[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
 }
 
 struct smol_norm_args { int32_t n; int32_t nrows; float eps; int32_t w_rows; };
