@@ -114,9 +114,11 @@ public:
             gr.n_slots = std::max(std::min(n_experts, 32), (int) (g_budget / std::max<size_t>(1, gr.stride)));
             gr.n_slots = std::min(gr.n_slots, layer_counts[g] * n_experts);
 
-            gr.gu_bank = rt.buf_vm((size_t) gr.n_slots * gr.gu_bytes, true);
-            if (gr.split_gu) gr.up_bank = rt.buf_vm((size_t) gr.n_slots * gr.up_bytes, true);
-            gr.dn_bank = rt.buf_vm((size_t) gr.n_slots * gr.dn_bytes, true);
+            // Only mlock expert cache when small (<=2048 MiB); on 8 GB Macs wiring >3.5 GB triggers swap throttling!
+            const bool pin_exp = (cache_mib <= 2048);
+            gr.gu_bank = rt.buf_vm((size_t) gr.n_slots * gr.gu_bytes, pin_exp);
+            if (gr.split_gu) gr.up_bank = rt.buf_vm((size_t) gr.n_slots * gr.up_bytes, pin_exp);
+            gr.dn_bank = rt.buf_vm((size_t) gr.n_slots * gr.dn_bytes, pin_exp);
             if (!gr.gu_bank || !gr.dn_bank || (gr.split_gu && !gr.up_bank)) {
                 err = "failed to allocate Metal expert cache banks";
                 return false;
@@ -174,6 +176,13 @@ public:
         std::vector<MtlIOJob> mjobs;
         std::vector<IOPool::Job> jobs;
 
+        // macOS MTLIOCommandQueue shines for small decode batches (<=8 misses -> zero-CPU SharedEvent),
+        // while sorted multi-threaded pread (IOPool, USER_INITIATED) handles large prefill batches!
+        // Optional override: SMOL_PF_IO=1 forces MTLIO for prefill too; SMOL_PF_IO=2 uses fd_cached (OS page cache).
+        static const int pf_io_mode = getenv("SMOL_PF_IO") ? atoi(getenv("SMOL_PF_IO")) : 0;
+        const bool use_mtlio_batch = rt.use_mtlio && rt.io_queue && rt.io_file &&
+                                     (((int) miss.size() <= 8) || pf_io_mode == 1);
+
         for (int idx : miss) {
             // Pick victim: lowest Aged-LFU among unpinned slots (fast scan of LRU front 32 entries)
             int vic = -1;
@@ -206,7 +215,7 @@ public:
             st.bytes_read += gr.stride;
 
             auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off) {
-                if (rt.use_mtlio && rt.io_queue && rt.io_file) {
+                if (use_mtlio_batch) {
                     mjobs.push_back({off, len, b, dst_off});
                 } else {
                     jobs.push_back({fd_nocache, off, len, (uint8_t *) b.contents + dst_off, nullptr});
@@ -220,7 +229,7 @@ public:
         }
 
         const double t0 = now_s();
-        if (rt.use_mtlio && rt.io_queue && rt.io_file && !mjobs.empty()) {
+        if (use_mtlio_batch && !mjobs.empty()) {
             std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
             if (@available(macOS 13.0, *)) {
                 id<MTLIOCommandBuffer> iocb = [rt.io_queue commandBuffer];
@@ -238,6 +247,106 @@ public:
                     [iocb commit];
                     [iocb waitUntilCompleted];
                 }
+            }
+        } else if (!jobs.empty()) {
+            std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
+            io.run_all(jobs);
+        }
+        st.t_read += now_s() - t0;
+    }
+
+    // Fetch multiple (layer, expert) pairs across all layers in ONE sorted parallel NVMe burst!
+    // Used by Speculative 1-CB Exact-Dominant Decode (SMOL_GPU_ROUTE=3) on dominant-miss retry.
+    void fetch_multi(MetalRuntime & rt, IOPool & io, int fd_nocache,
+                     const std::vector<std::pair<int, int>> & pairs, Stats & st) {
+        if (pairs.empty()) return;
+        std::vector<std::vector<char>> pinned(groups.size());
+        for (size_t g = 0; g < groups.size(); ++g) pinned[g].assign(groups[g].n_slots, 0);
+
+        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; };
+        std::vector<MtlIOJob> mjobs;
+        std::vector<IOPool::Job> jobs;
+        std::vector<std::pair<int, int>> misses;
+        misses.reserve(pairs.size());
+
+        for (const auto & [il, ex] : pairs) {
+            const auto & d = layers[il];
+            auto & gr = groups[d.group];
+            const int64_t key = (int64_t) il * n_experts + ex;
+            auto it = gr.slot_of.find(key);
+            if (it != gr.slot_of.end()) {
+                pinned[d.group][it->second] = 1;
+            } else {
+                misses.push_back({il, ex});
+            }
+        }
+        if (misses.empty()) return;
+
+        // Deduplicate (il, ex) pairs
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+
+        const bool use_mtlio_batch = rt.use_mtlio && rt.io_queue && rt.io_file && ((int) misses.size() <= 8);
+        int32_t * smp = slot_map_ptr();
+
+        for (const auto & [il, ex] : misses) {
+            const auto & d = layers[il];
+            auto & gr = groups[d.group];
+            auto & pin = pinned[d.group];
+            const int64_t key = (int64_t) il * n_experts + ex;
+            if (gr.slot_of.count(key)) continue;
+
+            int vic = -1;
+            float best_sc = 1e30f;
+            int scanned = 0;
+            for (int s : gr.lru) {
+                if (pin[s]) continue;
+                if (gr.lfu_score[s] < best_sc) { best_sc = gr.lfu_score[s]; vic = s; }
+                if (++scanned >= 32) break;
+            }
+            if (vic < 0) {
+                for (int s : gr.lru) if (!pin[s]) { vic = s; break; }
+            }
+            if (vic < 0) vic = 0;
+
+            if (gr.key_of[vic] >= 0) {
+                gr.slot_of.erase(gr.key_of[vic]);
+                if (smp) smp[gr.key_of[vic]] = -1;
+            }
+            gr.key_of[vic] = key;
+            gr.slot_of[key] = vic;
+            if (smp) smp[key] = vic;
+            gr.lfu_score[vic] = 1.0f;
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[vic]);
+            pin[vic] = 1;
+            st.misses++;
+            st.bytes_read += gr.stride;
+
+            auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off) {
+                if (use_mtlio_batch) {
+                    mjobs.push_back({off, len, b, dst_off});
+                } else {
+                    jobs.push_back({fd_nocache, off, len, (uint8_t *) b.contents + dst_off, nullptr});
+                }
+            };
+            enqueue(d.gu_off + (uint64_t) ex * d.gu_bytes, d.gu_bytes, gr.gu_bank, (size_t) vic * gr.gu_bytes);
+            if (gr.split_gu) {
+                enqueue(d.up_off + (uint64_t) ex * d.up_bytes, d.up_bytes, gr.up_bank, (size_t) vic * gr.up_bytes);
+            }
+            enqueue(d.dn_off + (uint64_t) ex * d.dn_bytes, d.dn_bytes, gr.dn_bank, (size_t) vic * gr.dn_bytes);
+        }
+
+        const double t0 = now_s();
+        if (use_mtlio_batch && !mjobs.empty()) {
+            std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
+            if (@available(macOS 13.0, *)) {
+                id<MTLIOCommandBuffer> iocb = [rt.io_queue commandBuffer];
+                for (const auto & mj : mjobs) {
+                    [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
+                        sourceHandle:rt.io_file sourceHandleOffset:mj.off];
+                }
+                [iocb commit];
+                [iocb waitUntilCompleted];
             }
         } else if (!jobs.empty()) {
             std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });

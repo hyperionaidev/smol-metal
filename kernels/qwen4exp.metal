@@ -114,6 +114,45 @@ kernel void q4_gdn_recurrence(
     const float dt_b = dt_bias[hv];
     const float sa   = ssm_a[hv];
 
+    // Fast path for prefill (T > 1): keep column d of S_hv in registers (half s_col[128] = 64 32-bit regs!)
+    // so device memory is read ONCE at t=0 and written ONCE at t=T-1 (512x less state bandwidth!).
+    if (a.T > 1) {
+        half s_col[128];
+        for (int i = 0; i < D; ++i) s_col[i] = (half) S_hv[i * D + d];
+
+        for (int t = 0; t < a.T; ++t) {
+            device const float * row = qkv_conv + (int64_t) t * a.conv_ch;
+            const float qv = row[hk * D + d];
+            const float kv = row[k_off + hk * D + d];
+            const float qn = rsqrt(smol_tg_sum(qv * qv, sh_red, tiisg, sgitg, 4) + a.eps);
+            const float kn = rsqrt(smol_tg_sum(kv * kv, sh_red, tiisg, sgitg, 4) + a.eps);
+            sh_q[d] = qv * qn * q_scale;
+            sh_k[d] = kv * kn;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float beta = 1.0f / (1.0f + exp(-beta_in[(int64_t) t * a.n_v_heads + hv]));
+            const float ab   = alpha_in[(int64_t) t * a.n_v_heads + hv] + dt_b;
+            const float sp   = ab > 20.0f ? ab : log(1.0f + exp(ab));
+            const float g    = exp(sp * sa);
+
+            float kv_mem = 0.0f;
+            for (int i = 0; i < D; ++i) kv_mem += (float) s_col[i] * sh_k[i];
+            kv_mem *= g;
+            const float vv    = row[v_off + hv * D + d];
+            const float delta = beta * (vv - kv_mem);
+            float y = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                const float s_new = (float) s_col[i] * g + sh_k[i] * delta;
+                s_col[i] = (half) s_new;
+                y += s_new * sh_q[i];
+            }
+            out[(int64_t) t * a.n_v_heads * D + hv * D + d] = y;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int i = 0; i < D; ++i) S_hv[i * D + d] = (float) s_col[i];
+        return;
+    }
+
     for (int t = 0; t < a.T; ++t) {
         device const float * row = qkv_conv + (int64_t) t * a.conv_ch;
         // L2-normalize q[hk] and k[hk] in threadgroup memory
@@ -470,20 +509,24 @@ struct q4_route_args {
     int32_t topk;
     int32_t layer;
     int32_t min_hits;
+    int32_t exact_top;
+    float   dom_ratio;
     float   cache_prior;
     float   exp_w_scale;
 };
 
-// Single-SIMD-group (32 threads) top-k softmax router with cache-prior and miss logging for async E-core prefetch.
-// Supports up to 256 experts (8 per lane). Zero CPU-GPU syncs!
+// Single-SIMD-group (32 threads) top-k softmax router with cache-prior, tail-miss prefetch logging,
+// and exact dominant-miss detection (for Speculative 1-CB Exact-Dominant Decode!).
 kernel void q4_gpu_route_softmax(
-        constant q4_route_args & a [[buffer(0)]],
-        device const float *   logits    [[buffer(1)]], // [n_expert]
-        device const int32_t * slot_map  [[buffer(2)]], // [n_expert] (>=0 resident slot, -1 on SSD)
-        device int32_t *       sel_slots [[buffer(3)]], // [topk]
-        device float *         sel_wts   [[buffer(4)]], // [topk]
-        device int32_t *       miss_log  [[buffer(5)]], // [n_layers * topk] (writes at layer*topk)
-        device int32_t *       hit_log   [[buffer(6)]], // [n_layers * topk] (writes at layer*topk)
+        constant q4_route_args & a     [[buffer(0)]],
+        device const float *   logits       [[buffer(1)]], // [n_expert]
+        device const int32_t * slot_map     [[buffer(2)]], // [n_expert] (>=0 resident slot, -1 on SSD)
+        device int32_t *       sel_slots    [[buffer(3)]], // [topk]
+        device float *         sel_wts      [[buffer(4)]], // [topk]
+        device int32_t *       miss_log     [[buffer(5)]], // [n_layers * topk]
+        device int32_t *       hit_log      [[buffer(6)]], // [n_layers * topk]
+        device int32_t *       dom_miss_log [[buffer(7)]], // [n_layers * topk] (dominant misses only)
+        device atomic_int *    dom_miss_cnt [[buffer(8)]], // [1] total dominant misses across all layers
         ushort tiisg [[thread_index_in_simdgroup]]) {
     float   lg[8];
     float   sc[8];
@@ -538,17 +581,37 @@ kernel void q4_gpu_route_softmax(
         if (w_sl >= 0) n_hits++;
     }
 
-    // 2. Log hits & misses (misses will be prefetched asynchronously on E-cores for the next token!)
+    // 2. Log hits, tail misses (async prefetch), and dominant misses (triggers 1-CB retry when exact_top > 0)
     if (tiisg == 0) {
+        float mx_all = picked_lg[0];
+        for (int k = 1; k < a.topk; ++k) if (picked_lg[k] > mx_all) mx_all = picked_lg[k];
+        float p_all[16];
+        float p_max = 0.0f;
+        for (int k = 0; k < a.topk; ++k) {
+            p_all[k] = exp(picked_lg[k] - mx_all);
+            if (p_all[k] > p_max) p_max = p_all[k];
+        }
         const int base = a.layer * a.topk;
+        int layer_dom_miss = 0;
         for (int k = 0; k < a.topk; ++k) {
             if (picked_sl[k] >= 0) {
-                hit_log[base + k]  = picked_e[k];
-                miss_log[base + k] = -1;
+                hit_log[base + k]      = picked_e[k];
+                miss_log[base + k]     = -1;
+                dom_miss_log[base + k] = -1;
             } else {
                 hit_log[base + k]  = -1;
                 miss_log[base + k] = picked_e[k];
+                const bool is_dom = (k < a.exact_top) || (a.dom_ratio > 0.0f && p_all[k] >= a.dom_ratio * p_max);
+                if (is_dom) {
+                    dom_miss_log[base + k] = picked_e[k];
+                    layer_dom_miss++;
+                } else {
+                    dom_miss_log[base + k] = -1;
+                }
             }
+        }
+        if (layer_dom_miss > 0) {
+            atomic_fetch_add_explicit(dom_miss_cnt, layer_dom_miss, memory_order_relaxed);
         }
     }
 

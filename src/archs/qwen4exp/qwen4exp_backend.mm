@@ -13,6 +13,7 @@
 #include "core/cpu_hybrid.h"
 
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -139,18 +140,35 @@ public:
     id<MTLBuffer> b_xg = nil, b_gu = nil, b_up = nil, b_h = nil, b_y = nil, b_moe = nil;
     id<MTLBuffer> b_wts = nil, b_rows = nil, b_logits = nil;
     id<MTLBuffer> b_sel_slots = nil, b_sel_wts = nil, b_miss_log = nil, b_hit_log = nil;
+    id<MTLBuffer> b_dom_miss_log = nil, b_dom_miss_cnt = nil;
+
+    // Reusable snapshot buffer for Chunked Speculative 1-CB Exact-Dominant Decode rollback
+    struct BakSlice { int il; id<MTLBuffer> buf; size_t off; size_t len; };
+    std::vector<BakSlice> gdn_bak_slices;
+    std::vector<uint8_t>  gdn_bak;
+    std::vector<float>    res_hc_bak;
 
     // Decode routing modes:
     //   SMOL_GPU_ROUTE=0: exact CPU routing (fetches all 8 experts, 0 drops)
     //   SMOL_GPU_ROUTE=1: 1-CB pure-cached GPU routing (fastest ~21 tok/s, drops all misses)
-    //   SMOL_GPU_ROUTE=2 (default): ratio-gated hybrid routing (top-3 + dominant misses ALWAYS exact via MTLIO,
-    //                               only low-weight tail misses dropped & prefetched asynchronously!)
-    int   gpu_route_mode = getenv("SMOL_GPU_ROUTE")  ? atoi(getenv("SMOL_GPU_ROUTE")) : 2;
-    float cache_prior    = getenv("SMOL_CACHE_PRIOR") ? (float) atof(getenv("SMOL_CACHE_PRIOR")) : 0.15f;
-    float dom_ratio      = getenv("SMOL_DOM_RATIO")   ? (float) atof(getenv("SMOL_DOM_RATIO"))   : 0.35f;
-    int   exact_top      = getenv("SMOL_EXACT_TOP")   ? atoi(getenv("SMOL_EXACT_TOP"))           : 3;
+    //   SMOL_GPU_ROUTE=2: layer-by-layer ratio-gated hybrid routing (81 CBs, exact top-k/dominant)
+    //   SMOL_GPU_ROUTE=3 (default): Chunked Speculative Exact-Dominant Decode (e.g. 5 chunks x 8 layers,
+    //                               retries ONLY the affected 8-layer chunk on a dominant miss!)
+    int   gpu_route_mode = getenv("SMOL_GPU_ROUTE")  ? atoi(getenv("SMOL_GPU_ROUTE")) : 3;
+    float cache_prior    = getenv("SMOL_CACHE_PRIOR") ? (float) atof(getenv("SMOL_CACHE_PRIOR")) : 0.40f;
+    float dom_ratio      = getenv("SMOL_DOM_RATIO")   ? (float) atof(getenv("SMOL_DOM_RATIO"))   : 0.80f;
+    int   exact_top      = getenv("SMOL_EXACT_TOP")   ? atoi(getenv("SMOL_EXACT_TOP"))           : 1;
     int   min_hits       = getenv("SMOL_MIN_HITS")    ? atoi(getenv("SMOL_MIN_HITS"))            : 4;
-    int   pf_max         = getenv("SMOL_PREFETCH_MAX") ? atoi(getenv("SMOL_PREFETCH_MAX"))       : 24;
+    int   pf_max         = getenv("SMOL_PREFETCH_MAX") ? atoi(getenv("SMOL_PREFETCH_MAX"))       : 40;
+    int   spec_retries   = getenv("SMOL_SPEC_RETRIES") ? atoi(getenv("SMOL_SPEC_RETRIES"))       : 2;
+    int   spec_chunk     = getenv("SMOL_SPEC_CHUNK")   ? atoi(getenv("SMOL_SPEC_CHUNK"))         : 8;
+
+    // Prefill weight-mass cap (scales smoothly with T: min(pf_cap, max(8, T/4)); 0 = 100% exact)
+    int   pf_exact_top   = getenv("SMOL_PF_EXACT_TOP") ? atoi(getenv("SMOL_PF_EXACT_TOP"))       : 8;
+    float pf_dom_ratio   = getenv("SMOL_PF_DOM_RATIO") ? (float) atof(getenv("SMOL_PF_DOM_RATIO")) : 0.35f;
+    int   pf_min_tok     = getenv("SMOL_PF_MIN_TOK")   ? atoi(getenv("SMOL_PF_MIN_TOK"))         : 3;
+    int   pf_cap         = getenv("SMOL_PF_CAP")       ? atoi(getenv("SMOL_PF_CAP"))             : 48;
+    int   pf_io_mode     = getenv("SMOL_PF_IO")        ? atoi(getenv("SMOL_PF_IO"))              : 0;
 
     struct StagedExp { int il, ex; std::vector<uint8_t> gu, up, dn; };
     std::thread pf_thread;
@@ -190,6 +208,12 @@ public:
                     if (pf_stop) break;
                     batch.swap(pf_req);
                 }
+                // Sort by file offset for sequential NVMe prefetch throughput
+                std::sort(batch.begin(), batch.end(), [&](const auto & a, const auto & b) {
+                    const uint64_t oa = ecache.layers[a.first].gu_off + (uint64_t) a.second * ecache.layers[a.first].gu_bytes;
+                    const uint64_t ob = ecache.layers[b.first].gu_off + (uint64_t) b.second * ecache.layers[b.first].gu_bytes;
+                    return oa < ob;
+                });
                 for (const auto & [il, ex] : batch) {
                     if (pf_stop) break;
                     const auto & d  = ecache.layers[il];
@@ -340,7 +364,7 @@ public:
             return def_t;
         };
         const ggml_type lm_qtype    = parse_qtype("SMOL_LM_QUANT",    GGML_TYPE_Q3_K);
-        const ggml_type dense_qtype = parse_qtype("SMOL_DENSE_QUANT", GGML_TYPE_Q4_0);
+        const ggml_type dense_qtype = parse_qtype("SMOL_DENSE_QUANT", GGML_TYPE_Q4_K);
 
         struct ResLoadItem {
             TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes;
@@ -405,18 +429,19 @@ public:
             l.is_ple  = (il == hp.ple_layer);
             const std::string p = "blk." + std::to_string(il) + ".";
 
+            // Keep sensitive 4-stream Hyper-Connection highway projections in full raw precision
             want_res(p + "hc_attn_norm.weight",        l.hc_attn_norm, true, true);
-            want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true, false, dense_qtype);
-            want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false, false, dense_qtype);
+            want_res(p + "hc_attn_up.weight",          l.hc_attn_up,   true);
+            want_res(p + "hc_attn_down_inject.weight", l.hc_attn_down_inject, false);
             if (!l.hc_attn_down_inject.ok()) {
-                want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true, false, dense_qtype);
+                want_res(p + "hc_attn_down.weight",    l.hc_attn_down, true);
                 want_res(p + "hc_attn_inject.weight",  l.hc_attn_inject, true);
             }
             want_res(p + "hc_ffn_norm.weight",         l.hc_ffn_norm, true, true);
-            want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true, false, dense_qtype);
-            want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false, false, dense_qtype);
+            want_res(p + "hc_ffn_up.weight",           l.hc_ffn_up,   true);
+            want_res(p + "hc_ffn_down_inject.weight",  l.hc_ffn_down_inject, false);
             if (!l.hc_ffn_down_inject.ok()) {
-                want_res(p + "hc_ffn_down.weight",     l.hc_ffn_down, true, false, dense_qtype);
+                want_res(p + "hc_ffn_down.weight",     l.hc_ffn_down, true);
                 want_res(p + "hc_ffn_inject.weight",   l.hc_ffn_inject, true);
             }
 
@@ -639,8 +664,32 @@ public:
         b_logits  = fbuf((size_t) hp.n_vocab_pad);
         b_sel_slots = rt.buf((size_t) hp.n_expert_used * sizeof(int32_t));
         b_sel_wts   = fbuf((size_t) hp.n_expert_used);
-        b_miss_log  = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
-        b_hit_log   = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
+        b_miss_log     = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
+        b_hit_log      = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
+        b_dom_miss_log = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
+        b_dom_miss_cnt = rt.buf(sizeof(int32_t));
+
+        // Build snapshot slice table for fast parallel DeltaNet+PLE rollback in Chunked Speculative mode
+        size_t bak_tot = 0;
+        gdn_bak_slices.clear();
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (gdn_conv_st[il]) {
+                gdn_bak_slices.push_back({il, gdn_conv_st[il], bak_tot, gdn_conv_st[il].length});
+                bak_tot += gdn_conv_st[il].length;
+            }
+            if (gdn_ssm_st[il]) {
+                gdn_bak_slices.push_back({il, gdn_ssm_st[il], bak_tot, gdn_ssm_st[il].length});
+                bak_tot += gdn_ssm_st[il].length;
+            }
+        }
+        if (ple_conv_st) {
+            gdn_bak_slices.push_back({hp.ple_layer, ple_conv_st, bak_tot, ple_conv_st.length});
+            bak_tot += ple_conv_st.length;
+        }
+        if (gpu_route_mode == 3) {
+            gdn_bak.resize(bak_tot);
+            res_hc_bak.resize(hc_dim);
+        }
 
         if (gpu_route_mode > 0) start_prefetcher();
         if (output.type == GGML_TYPE_Q3_K && cpu_lm_frac > 0.0f) {
@@ -892,7 +941,7 @@ public:
             return true;
         };
         auto can_gpu_route = [&]() -> bool {
-            if (gpu_route_mode != 1 || !can_ind_moe()) return false;
+            if ((gpu_route_mode != 1 && gpu_route_mode != 3) || !can_ind_moe()) return false;
             for (const auto & gr : ecache.groups) {
                 if (gr.slot_of.empty()) return false;
             }
@@ -900,15 +949,14 @@ public:
         };
 
         // Drain any asynchronously prefetched experts into ExpertCache while GPU is idle
-        const double t_dr0 = now_s();
         drain_prefetched();
-        const double t_dr1 = now_s();
         const bool fast_1cb   = can_gpu_route();
-        const bool hybrid_dec = (!fast_1cb && gpu_route_mode == 2 && can_ind_moe());
+        const bool spec_1cb   = (fast_1cb && gpu_route_mode == 3);
+        const bool hybrid_dec = (!fast_1cb && (gpu_route_mode == 2 || gpu_route_mode == 3) && can_ind_moe());
         std::vector<std::pair<int, int>> hybrid_pf;
 
-        id<MTLCommandBuffer> cb1 = fast_1cb ? [rt.queue commandBuffer] : nil;
-        id<MTLComputeCommandEncoder> enc1 = fast_1cb ? new_enc(cb1) : nil;
+        id<MTLCommandBuffer> cb1 = nil;
+        id<MTLComputeCommandEncoder> enc1 = nil;
 
         auto proj_ind = [&](id<MTLComputeCommandEncoder> e, ggml_type wt, int ne00, int ne01,
                             id<MTLBuffer> wbank, size_t exp_bytes,
@@ -939,8 +987,60 @@ public:
             st.n_disp++;
         };
 
-        // 2. Execute all 40 decoder layers
-        for (int il = 0; il < hp.n_layer; ++il) {
+        // 2. Execute all 40 decoder layers (Chunked Speculative Exact-Dominant Decode when SMOL_GPU_ROUTE=3!)
+        double pf_bak = 0, pf_cb1 = 0, pf_io = 0, pf_amx = 0, pf_cb2 = 0, pf_lm = 0;
+        int pf_misses = 0, pf_need = 0, pf_retries = 0;
+        const int max_attempts = spec_1cb ? std::max(0, spec_retries) : 0;
+        const int chunk_size   = spec_1cb ? std::clamp(spec_chunk, 1, hp.n_layer) : hp.n_layer;
+        std::vector<std::pair<int, int>> all_next_pf;
+
+        for (int il0 = 0; il0 < hp.n_layer; il0 += chunk_size) {
+        const int il1 = std::min(hp.n_layer, il0 + chunk_size);
+        const bool is_last_chunk = (il1 == hp.n_layer);
+
+        // Snapshot ONLY the DeltaNet/PLE states & 32 KiB residual inside this chunk [il0, il1)
+        std::vector<BakSlice> chunk_slices;
+        if (spec_1cb && !gdn_bak.empty()) {
+            const double t_b0 = prof ? now_s() : 0.0;
+            chunk_slices.reserve(16);
+            for (const auto & sl : gdn_bak_slices) {
+                if (sl.il >= il0 && sl.il < il1) chunk_slices.push_back(sl);
+            }
+            memcpy(res_hc_bak.data(), r_hc, (size_t) hc_dim * sizeof(float));
+            if (!chunk_slices.empty()) {
+                uint8_t * dst_base = gdn_bak.data();
+                const BakSlice * slices = chunk_slices.data();
+                dispatch_apply(chunk_slices.size(),
+                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                               ^(size_t idx) {
+                                   memcpy(dst_base + slices[idx].off, slices[idx].buf.contents, slices[idx].len);
+                               });
+            }
+            if (prof) pf_bak += now_s() - t_b0;
+        }
+
+        for (int attempt = 0; attempt <= max_attempts; ++attempt) {
+            if (attempt > 0) {
+                const double t_b0 = prof ? now_s() : 0.0;
+                if (!chunk_slices.empty()) {
+                    const uint8_t * src_base = gdn_bak.data();
+                    const BakSlice * slices = chunk_slices.data();
+                    dispatch_apply(chunk_slices.size(),
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                   ^(size_t idx) {
+                                       memcpy(slices[idx].buf.contents, src_base + slices[idx].off, slices[idx].len);
+                                   });
+                }
+                memcpy(r_hc, res_hc_bak.data(), (size_t) hc_dim * sizeof(float));
+                if (prof) pf_bak += now_s() - t_b0;
+            }
+            if (fast_1cb) {
+                *(int32_t *) b_dom_miss_cnt.contents = 0;
+                cb1  = [rt.queue commandBuffer];
+                enc1 = new_enc(cb1);
+            }
+
+            for (int il = il0; il < il1; ++il) {
             const auto & l = L[il];
             id<MTLCommandBuffer> cb = fast_1cb ? cb1 : [rt.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = fast_1cb ? enc1 : new_enc(cb);
@@ -1094,10 +1194,12 @@ public:
             }
 
             if (fast_1cb && l.ffn_gate_inp.ok()) {
-                // 1-CB/token GPU-side routing + indirect MoE (ZERO CPU syncs, ZERO SSD stalls!)
+                // 1-CB/token GPU-side routing + indirect MoE (ZERO CPU syncs; logs dominant misses in spec_1cb!)
                 bar(enc);
-                struct { int32_t ne, topk, il, mh; float prior, wsc; } ra = {
-                    hp.n_expert, hp.n_expert_used, il, min_hits, cache_prior, hp.exp_w_scale
+                struct { int32_t ne, topk, il, mh, etop; float dom_r, prior, wsc; } ra = {
+                    hp.n_expert, hp.n_expert_used, il, min_hits,
+                    spec_1cb ? exact_top : 0, spec_1cb ? dom_ratio : 0.0f,
+                    cache_prior, hp.exp_w_scale
                 };
                 [enc setComputePipelineState:rt.pipe("q4_gpu_route_softmax")];
                 [enc setBytes:&ra length:sizeof(ra) atIndex:0];
@@ -1107,6 +1209,8 @@ public:
                 [enc setBuffer:b_sel_wts       offset:0 atIndex:4];
                 [enc setBuffer:b_miss_log      offset:0 atIndex:5];
                 [enc setBuffer:b_hit_log       offset:0 atIndex:6];
+                [enc setBuffer:b_dom_miss_log  offset:0 atIndex:7];
+                [enc setBuffer:b_dom_miss_cnt  offset:0 atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 if (l.has_shexp) {
                     struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_shexp, 0, 0, 0};
@@ -1151,10 +1255,12 @@ public:
                 continue;
             }
 
+            const double t_c1 = prof ? now_s() : 0.0;
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
             st.n_cb++;
+            if (prof) pf_cb1 += now_s() - t_c1;
 
             if (hybrid_dec && l.ffn_gate_inp.ok()) {
                 // Ratio-gated hybrid decode: top-3 + dominant misses ALWAYS exact via MTLIO->MTLSharedEvent;
@@ -1201,11 +1307,14 @@ public:
 
                 uint64_t io_ev = 0;
                 id<MTLIOCommandBuffer> io_cb = nil;
+                const double t_i0 = prof ? now_s() : 0.0;
                 if (n_need > 0) {
                     int32_t fetched_sl[16];
                     ecache.fetch(rt, io, gguf.fd_nocache, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
                     for (int j = 0; j < n_need; ++j) sel_sl[need_k[j]] = fetched_sl[j];
+                    pf_need += n_need;
                 }
+                if (prof) pf_io += now_s() - t_i0;
 
                 float sum = 0.0f;
                 for (int k = 0; k < hp.n_expert_used; ++k) if (sel_sl[k] >= 0) sum += p[k];
@@ -1254,31 +1363,111 @@ public:
                 [enc2 dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(enc2);
                 run_hc_combine(enc2, b_moe);
+                const double t_c2 = prof ? now_s() : 0.0;
                 [enc2 endEncoding];
                 [cb2 commit];
                 [cb2 waitUntilCompleted];
                 st.n_cb++;
+                if (prof) pf_cb2 += now_s() - t_c2;
                 continue;
             }
 
-            // CPU top-8 softmax routing + SSD ExpertCache fetch (MTLIO->MTLSharedEvent!)
+            // CPU top-8 softmax routing + SSD ExpertCache fetch (MTLIO->MTLSharedEvent or sorted IOPool)
             if (l.ffn_gate_inp.ok()) {
                 const float * r_all = (const float *) b_router.contents;
                 float * wts_p = (float *) b_wts.contents;
                 int32_t * rows_p = (int32_t *) b_rows.contents;
                 std::vector<std::vector<int>> by(hp.n_expert);
-                for (int t = 0; t < T; ++t) {
-                    const float * lg = r_all + (size_t) t * hp.n_expert;
-                    int ord[256];
-                    std::iota(ord, ord + hp.n_expert, 0);
-                    std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert,
-                                      [&](int a, int b) { return lg[a] > lg[b]; });
-                    float mx = lg[ord[0]], sum = 0.0f, p[16];
-                    for (int k = 0; k < hp.n_expert_used; ++k) { p[k] = expf(lg[ord[k]] - mx); sum += p[k]; }
-                    const float inv = hp.exp_w_scale / (sum + 1e-20f);
-                    for (int k = 0; k < hp.n_expert_used; ++k) {
-                        wts_p[t * hp.n_expert_used + k] = p[k] * inv;
-                        by[ord[k]].push_back(t * hp.n_expert_used + k);
+                const bool prune_tail = (T >= 16 && (pf_exact_top < hp.n_expert_used || pf_cap > 0));
+                if (!prune_tail) {
+                    for (int t = 0; t < T; ++t) {
+                        const float * lg = r_all + (size_t) t * hp.n_expert;
+                        int ord[256];
+                        std::iota(ord, ord + hp.n_expert, 0);
+                        std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert,
+                                          [&](int a, int b) { return lg[a] > lg[b]; });
+                        float mx = lg[ord[0]], sum = 0.0f, p[16];
+                        for (int k = 0; k < hp.n_expert_used; ++k) { p[k] = expf(lg[ord[k]] - mx); sum += p[k]; }
+                        const float inv = hp.exp_w_scale / (sum + 1e-20f);
+                        for (int k = 0; k < hp.n_expert_used; ++k) {
+                            wts_p[t * hp.n_expert_used + k] = p[k] * inv;
+                            by[ord[k]].push_back(t * hp.n_expert_used + k);
+                        }
+                    }
+                } else {
+                    // Weight-mass & ratio-gated prefill expert selection:
+                    //   - ALWAYS keep all already-cached experts (0 SSD reads!)
+                    //   - ALWAYS keep every token's top-1 expert (or top-pf_exact_top if pf_cap == 0)
+                    //   - When pf_cap > 0: rank remaining uncached misses by total normalized routing mass
+                    //     across the batch and fetch the top pf_cap misses (renormalizing kept weights)!
+                    const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
+                    std::vector<int>   tok_ord((size_t) T * hp.n_expert_used);
+                    std::vector<float> tok_p((size_t) T * hp.n_expert_used);
+                    int   cnt[256]  = {0};
+                    float mass[256] = {0.0f};
+                    char  keep[256] = {0};
+                    for (int e = 0; e < hp.n_expert; ++e) if (smp[e] >= 0) keep[e] = 1;
+                    for (int t = 0; t < T; ++t) {
+                        const float * lg = r_all + (size_t) t * hp.n_expert;
+                        int ord[256];
+                        std::iota(ord, ord + hp.n_expert, 0);
+                        std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert,
+                                          [&](int a, int b) { return lg[a] > lg[b]; });
+                        float mx = lg[ord[0]], tsum = 0.0f;
+                        for (int k = 0; k < hp.n_expert_used; ++k) {
+                            const float pk = expf(lg[ord[k]] - mx);
+                            tok_ord[(size_t) t * hp.n_expert_used + k] = ord[k];
+                            tok_p[(size_t) t * hp.n_expert_used + k]   = pk;
+                            tsum += pk;
+                        }
+                        const float inv_t = 1.0f / (tsum + 1e-20f);
+                        for (int k = 0; k < hp.n_expert_used; ++k) {
+                            const int ex = ord[k];
+                            const float pk = tok_p[(size_t) t * hp.n_expert_used + k];
+                            cnt[ex]++;
+                            mass[ex] += pk * inv_t;
+                            if (pf_cap > 0) {
+                                if (k == 0) keep[ex] = 1; // every token ALWAYS gets its exact top-1
+                            } else {
+                                if (k < pf_exact_top || pk >= pf_dom_ratio) keep[ex] = 1;
+                            }
+                        }
+                    }
+                    if (pf_cap > 0) {
+                        // Scale cap smoothly with prompt batch size T so short prompts don't over-fetch tail misses
+                        const int eff_cap = std::min(pf_cap, std::max(8, T / 4));
+                        int n_miss_kept = 0;
+                        std::vector<int> cand;
+                        for (int e = 0; e < hp.n_expert; ++e) {
+                            if (smp[e] < 0 && keep[e]) n_miss_kept++;
+                            else if (smp[e] < 0 && cnt[e] > 0) cand.push_back(e);
+                        }
+                        if (n_miss_kept < eff_cap && !cand.empty()) {
+                            std::sort(cand.begin(), cand.end(), [&](int a, int b) { return mass[a] > mass[b]; });
+                            const int take = std::min((int) cand.size(), eff_cap - n_miss_kept);
+                            for (int i = 0; i < take; ++i) keep[cand[i]] = 1;
+                        }
+                    } else {
+                        for (int e = 0; e < hp.n_expert; ++e) if (cnt[e] >= pf_min_tok) keep[e] = 1;
+                    }
+                    for (int t = 0; t < T; ++t) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < hp.n_expert_used; ++k) {
+                            const int ex = tok_ord[(size_t) t * hp.n_expert_used + k];
+                            if (keep[ex]) sum += tok_p[(size_t) t * hp.n_expert_used + k];
+                        }
+                        const float inv = hp.exp_w_scale / (sum + 1e-20f);
+                        for (int k = 0; k < hp.n_expert_used; ++k) {
+                            const int idx = t * hp.n_expert_used + k;
+                            const int ex  = tok_ord[idx];
+                            if (keep[ex]) {
+                                wts_p[idx] = tok_p[idx] * inv;
+                                by[ex].push_back(idx);
+                            } else {
+                                wts_p[idx]  = 0.0f;
+                                rows_p[idx] = -1;
+                            }
+                        }
                     }
                 }
                 std::vector<int> uniq;
@@ -1291,12 +1480,7 @@ public:
                         for (int idx : by[x]) rows_p[idx] = r_tot++;
                     }
                 }
-                std::vector<int32_t> slots(uniq.size());
-                uint64_t io_ev = 0;
-                id<MTLIOCommandBuffer> io_cb = nil;
-                ecache.fetch(rt, io, gguf.fd_nocache, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
-
-                // Gather token activations for each routed expert row into b_xg
+                // Gather token activations for each routed expert row into b_xg BEFORE SSD I/O
                 const float * cur_f = (const float *) b_cur.contents;
                 float * xg_f = (float *) b_xg.contents;
                 for (int x : uniq) {
@@ -1308,7 +1492,6 @@ public:
                     }
                 }
 
-                // Execute routed experts on GPU (using SSD-streamed ExpertCache banks) + shared expert
                 const auto & ed = ecache.layers[il];
                 const auto & gr = ecache.groups[ed.group];
                 auto proj_bank = [&](id<MTLComputeCommandEncoder> e2, ggml_type wt, int ne00, int ne01,
@@ -1318,16 +1501,114 @@ public:
                     st.n_disp++;
                 };
 
+                // 2-Wave GPU/SSD overlap during prefill (T >= 16): run Wave 1 (hits + first 45% of misses + shared expert)
+                // on GPU CONCURRENTLY while IOPool reads Wave 2 from SSD -> hides GPU compute behind NVMe reads!
+                std::vector<int32_t> slots(uniq.size(), -1);
+                uint64_t io_ev = 0;
+                id<MTLIOCommandBuffer> io_cb = nil;
+                const int pf_fd = (pf_io_mode == 2) ? gguf.fd_cached : gguf.fd_nocache;
+                const bool use_2wave = (T >= 16 && gr.split_gu && uniq.size() >= 16 && pf_io_mode != 1);
+
+                id<MTLCommandBuffer> cb_w1 = nil;
+                std::vector<char> in_w1(uniq.size(), 0);
+                if (use_2wave) {
+                    const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
+                    std::vector<size_t> w1_idx, w2_idx, miss_idx;
+                    for (size_t i = 0; i < uniq.size(); ++i) {
+                        if (smp[uniq[i]] >= 0) w1_idx.push_back(i);
+                        else                   miss_idx.push_back(i);
+                    }
+                    const size_t w1_miss_n = miss_idx.size() * 45 / 100;
+                    for (size_t k = 0; k < w1_miss_n; ++k) w1_idx.push_back(miss_idx[k]);
+                    for (size_t k = w1_miss_n; k < miss_idx.size(); ++k) w2_idx.push_back(miss_idx[k]);
+
+                    // Fetch Wave 1
+                    if (!w1_idx.empty()) {
+                        std::vector<int> w1_ex(w1_idx.size());
+                        std::vector<int32_t> w1_sl(w1_idx.size());
+                        for (size_t k = 0; k < w1_idx.size(); ++k) { w1_ex[k] = uniq[w1_idx[k]]; in_w1[w1_idx[k]] = 1; }
+                        const uint64_t m_b = st.misses;
+                        const double t_i0 = prof ? now_s() : 0.0;
+                        ecache.fetch(rt, io, pf_fd, il, w1_ex.data(), (int) w1_ex.size(), w1_sl.data(), st);
+                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
+                        for (size_t k = 0; k < w1_idx.size(); ++k) slots[w1_idx[k]] = w1_sl[k];
+
+                        // Launch Wave 1 + shared expert on GPU ASYNC while CPU/IOPool reads Wave 2!
+                        cb_w1 = [rt.queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc_w1 = new_enc(cb_w1);
+                        for (size_t i : w1_idx) {
+                            const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                            const size_t sl = (size_t) slots[i];
+                            proj_bank(enc_w1, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes,
+                                      b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_gu, (size_t) r0 * hp.n_ff_exp * 4);
+                            proj_bank(enc_w1, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, sl * gr.up_bytes,
+                                      b_xg, (size_t) r0 * hp.n_embd * 4, ne, b_up, (size_t) r0 * hp.n_ff_exp * 4);
+                        }
+                        if (l.has_shexp) {
+                            struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.n_ff_shexp, 0, 0, 0};
+                            [enc_w1 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                            [enc_w1 setBytes:&sa length:sizeof(sa) atIndex:0];
+                            [enc_w1 setBuffer:b_shexp_g offset:0 atIndex:1];
+                            [enc_w1 setBuffer:b_shexp_u offset:0 atIndex:2];
+                            [enc_w1 setBuffer:b_shexp_h offset:0 atIndex:3];
+                            [enc_w1 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        bar(enc_w1);
+                        for (size_t i : w1_idx) {
+                            const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                            struct { int32_t n; float f0, f1; int32_t i0; } sa = {ne * hp.n_ff_exp, 0, 0, 0};
+                            [enc_w1 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                            [enc_w1 setBytes:&sa length:sizeof(sa) atIndex:0];
+                            [enc_w1 setBuffer:b_gu offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:1];
+                            [enc_w1 setBuffer:b_up offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:2];
+                            [enc_w1 setBuffer:b_h  offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:3];
+                            [enc_w1 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        if (l.has_shexp) proj(enc_w1, l.ffn_down_shexp, b_shexp_h, 0, T, b_shexp_o, 0);
+                        bar(enc_w1);
+                        for (size_t i : w1_idx) {
+                            const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                            proj_bank(enc_w1, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, (size_t) slots[i] * gr.dn_bytes,
+                                      b_h, (size_t) r0 * hp.n_ff_exp * 4, ne, b_y, (size_t) r0 * hp.n_embd * 4);
+                        }
+                        [enc_w1 endEncoding];
+                        [cb_w1 commit];
+                        st.n_cb++;
+                    }
+
+                    // Fetch Wave 2 from SSD while GPU executes Wave 1!
+                    if (!w2_idx.empty()) {
+                        std::vector<int> w2_ex(w2_idx.size());
+                        std::vector<int32_t> w2_sl(w2_idx.size());
+                        for (size_t k = 0; k < w2_idx.size(); ++k) w2_ex[k] = uniq[w2_idx[k]];
+                        const uint64_t m_b = st.misses;
+                        const double t_i0 = prof ? now_s() : 0.0;
+                        ecache.fetch(rt, io, pf_fd, il, w2_ex.data(), (int) w2_ex.size(), w2_sl.data(), st);
+                        if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
+                        for (size_t k = 0; k < w2_idx.size(); ++k) slots[w2_idx[k]] = w2_sl[k];
+                    }
+                    if (cb_w1) [cb_w1 waitUntilCompleted];
+                } else {
+                    const uint64_t m_before = st.misses;
+                    const double t_i0 = prof ? now_s() : 0.0;
+                    ecache.fetch(rt, io, pf_fd, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
+                    if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_before); }
+                }
+
                 // Dynamic Apple AMX (Accelerate cblas_sgemm) parallel prefill MoE offload (T >= 16)
                 std::vector<char> is_amx(uniq.size(), 0);
                 std::vector<size_t> amx_list;
                 if (T >= 16 && amx_pf_frac > 0.0f && gr.split_gu && uniq.size() >= 4) {
-                    std::vector<size_t> by_cnt(uniq.size());
-                    std::iota(by_cnt.begin(), by_cnt.end(), 0);
+                    std::vector<size_t> by_cnt;
+                    by_cnt.reserve(uniq.size());
+                    int rem_rows = 0;
+                    for (size_t i = 0; i < uniq.size(); ++i) {
+                        if (!in_w1[i]) { by_cnt.push_back(i); rem_rows += (int) by[uniq[i]].size(); }
+                    }
                     std::sort(by_cnt.begin(), by_cnt.end(), [&](size_t a, size_t b) {
                         return by[uniq[a]].size() > by[uniq[b]].size();
                     });
-                    const int target_rows = std::max(1, (int) ((float) r_tot * amx_pf_frac));
+                    const int target_rows = std::max(1, (int) ((float) rem_rows * amx_pf_frac));
                     int acc_rows = 0;
                     for (size_t idx : by_cnt) {
                         if ((int) by[uniq[idx]].size() < 4) break;
@@ -1343,7 +1624,7 @@ public:
                 if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
-                    if (is_amx[i]) continue;
+                    if (in_w1[i] || is_amx[i]) continue;
                     const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
                     const size_t sl = (size_t) slots[i];
                     if (gr.split_gu) {
@@ -1358,13 +1639,27 @@ public:
                 }
                 bar(enc2);
                 if (gr.split_gu) {
-                    struct { int32_t n; float f0, f1; int32_t i0; } sa = {r_tot * hp.n_ff_exp, 0, 0, 0};
-                    [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
-                    [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
-                    [enc2 setBuffer:b_gu offset:0 atIndex:1];
-                    [enc2 setBuffer:b_up offset:0 atIndex:2];
-                    [enc2 setBuffer:b_h offset:0 atIndex:3];
-                    [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (use_2wave) {
+                        for (size_t i = 0; i < uniq.size(); ++i) {
+                            if (in_w1[i] || is_amx[i]) continue;
+                            const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
+                            struct { int32_t n; float f0, f1; int32_t i0; } sa = {ne * hp.n_ff_exp, 0, 0, 0};
+                            [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                            [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                            [enc2 setBuffer:b_gu offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:1];
+                            [enc2 setBuffer:b_up offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:2];
+                            [enc2 setBuffer:b_h  offset:(size_t) r0 * hp.n_ff_exp * 4 atIndex:3];
+                            [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                    } else {
+                        struct { int32_t n; float f0, f1; int32_t i0; } sa = {r_tot * hp.n_ff_exp, 0, 0, 0};
+                        [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
+                        [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
+                        [enc2 setBuffer:b_gu offset:0 atIndex:1];
+                        [enc2 setBuffer:b_up offset:0 atIndex:2];
+                        [enc2 setBuffer:b_h offset:0 atIndex:3];
+                        [enc2 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                 } else {
                     // Fused gate_up layout: [gate(n_ff_exp) | up(n_ff_exp)] per row
                     for (int rr = 0; rr < r_tot; ++rr) {
@@ -1379,12 +1674,12 @@ public:
                 }
                 bar(enc2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
-                    if (is_amx[i]) continue;
+                    if (in_w1[i] || is_amx[i]) continue;
                     const int x = uniq[i], r0 = start[x], ne = (int) by[x].size();
                     proj_bank(enc2, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, (size_t) slots[i] * gr.dn_bytes,
                               b_h, (size_t) r0 * hp.n_ff_exp * 4, ne, b_y, (size_t) r0 * hp.n_embd * 4);
                 }
-                if (l.has_shexp) {
+                if (l.has_shexp && !cb_w1) {
                     struct { int32_t n; float f0, f1; int32_t i0; } sa = {T * hp.n_ff_shexp, 0, 0, 0};
                     [enc2 setComputePipelineState:rt.pipe("smol_silu_mul")];
                     [enc2 setBytes:&sa length:sizeof(sa) atIndex:0];
@@ -1397,6 +1692,7 @@ public:
                 }
                 if (use_amx) {
                     // Commit GPU experts now so Apple AMX runs concurrently on the top-token experts!
+                    const double t_a0 = prof ? now_s() : 0.0;
                     [enc2 endEncoding];
                     [cb2 commit];
                     st.n_cb++;
@@ -1404,6 +1700,8 @@ public:
                     if (io_ev > 0 && rt.ev_io) {
                         while (rt.ev_io.signaledValue < io_ev) std::this_thread::yield();
                     }
+                    const double t_a1 = prof ? now_s() : 0.0;
+                    if (prof) pf_io += t_a1 - t_a0;
                     const auto gu_to_f = ggml_get_type_traits(gr.gu_type)->to_float;
                     const auto up_to_f = ggml_get_type_traits(gr.up_type)->to_float;
                     const auto dn_to_f = ggml_get_type_traits(gr.dn_type)->to_float;
@@ -1434,7 +1732,10 @@ public:
                                     1.0f, amx_h.data(), hp.n_ff_exp, amx_wd.data(), hp.n_ff_exp, 0.0f,
                                     y_base + (size_t) r0 * hp.n_embd, hp.n_embd);
                     }
+                    if (prof) pf_amx += now_s() - t_a1;
+                    const double t_w0 = prof ? now_s() : 0.0;
                     [cb2 waitUntilCompleted];
+                    if (prof) pf_cb2 += now_s() - t_w0;
                     cb2 = [rt.queue commandBuffer];
                     enc2 = new_enc(cb2);
                 } else {
@@ -1452,19 +1753,22 @@ public:
                 [enc2 dispatchThreads:MTLSizeMake(hp.n_embd, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(enc2);
                 run_hc_combine(enc2, b_moe);
+                const double t_c2b = prof ? now_s() : 0.0;
                 [enc2 endEncoding];
                 [cb2 commit];
                 [cb2 waitUntilCompleted];
                 st.n_cb++;
+                if (prof) pf_cb2 += now_s() - t_c2b;
             }
         }
 
-        // 3. Final HC head mixer + LM head logits for last token
+        // 3. Finalize this chunk's CB (plus final HC head + LM head on the last chunk)
         if (fast_1cb) {
-            const bool do_cpu_lm = want_logits && output.type == GGML_TYPE_Q3_K && ev_lm && cpu_lm_frac > 0.0f;
+            const bool do_lm     = is_last_chunk && want_logits;
+            const bool do_cpu_lm = do_lm && output.type == GGML_TYPE_Q3_K && ev_lm && cpu_lm_frac > 0.0f;
             int r_split = hp.n_vocab;
             uint64_t lm_ev = 0;
-            if (want_logits) {
+            if (do_lm) {
                 run_hc_mix(enc1, hc_head_norm, hc_head_down, hc_head_up, TensorInfo{}, TensorInfo{});
                 if (do_cpu_lm) {
                     r_split = (int) ((float) hp.n_vocab * (1.0f - cpu_lm_frac));
@@ -1482,25 +1786,56 @@ public:
                     proj(enc1, output, b_cur, 0, 1, b_logits, 0);
                 }
             }
+            const double t_c1 = prof ? now_s() : 0.0;
             [enc1 endEncoding];
             [cb1 commit];
             if (do_cpu_lm) {
                 while (ev_lm.signaledValue < lm_ev) {
                     std::this_thread::yield();
                 }
-                cpu_pool.run_q3k_lm_slice(
-                    (const uint8_t *) res.contents + output.buf_off,
-                    output.row_bytes, hp.n_embd, r_split, hp.n_vocab,
-                    (const float *) b_cur.contents, 0.0f, (float *) b_logits.contents, true);
+                const bool skip_cpu_lm = spec_1cb && attempt < max_attempts &&
+                                         (*(volatile int32_t *) b_dom_miss_cnt.contents > 0);
+                if (!skip_cpu_lm) {
+                    cpu_pool.run_q3k_lm_slice(
+                        (const uint8_t *) res.contents + output.buf_off,
+                        output.row_bytes, hp.n_embd, r_split, hp.n_vocab,
+                        (const float *) b_cur.contents, 0.0f, (float *) b_logits.contents, true);
+                }
             }
             [cb1 waitUntilCompleted];
             st.n_cb++;
+            if (prof) pf_cb1 += now_s() - t_c1;
 
-            // Process hit/miss logs and kick off async E-core prefetch for next token!
+            const int32_t n_dom = spec_1cb ? *(const int32_t *) b_dom_miss_cnt.contents : 0;
             const int32_t * hl = (const int32_t *) b_hit_log.contents;
+            if (n_dom > 0 && attempt < max_attempts) {
+                // Keep all hits in this chunk warm in LRU, then fetch ONLY this chunk's dominant misses!
+                for (int il = il0; il < il1; ++il) {
+                    for (int k = 0; k < hp.n_expert_used; ++k) {
+                        const int idx = il * hp.n_expert_used + k;
+                        if (hl[idx] >= 0) ecache.touch_hit(il, hl[idx]);
+                    }
+                }
+                const int32_t * dml = (const int32_t *) b_dom_miss_log.contents;
+                std::vector<std::pair<int, int>> dom_batch;
+                dom_batch.reserve((size_t) n_dom);
+                for (int il = il0; il < il1; ++il) {
+                    for (int k = 0; k < hp.n_expert_used; ++k) {
+                        const int idx = il * hp.n_expert_used + k;
+                        if (dml[idx] >= 0) dom_batch.push_back({il, dml[idx]});
+                    }
+                }
+                const double t_i0 = prof ? now_s() : 0.0;
+                ecache.fetch_multi(rt, io, gguf.fd_nocache, dom_batch, st);
+                if (prof) pf_io += now_s() - t_i0;
+                pf_need += (int) dom_batch.size();
+                pf_retries++;
+                continue;
+            }
+
+            // Chunk accepted! Record hits/misses for this chunk's layers
             const int32_t * ml = (const int32_t *) b_miss_log.contents;
-            std::vector<std::pair<int, int>> next_pf;
-            for (int il = 0; il < hp.n_layer; ++il) {
+            for (int il = il0; il < il1; ++il) {
                 for (int k = 0; k < hp.n_expert_used; ++k) {
                     const int idx = il * hp.n_expert_used + k;
                     if (hl[idx] >= 0) {
@@ -1509,18 +1844,24 @@ public:
                     }
                     if (ml[idx] >= 0) {
                         st.misses++;
-                        if ((int) next_pf.size() < pf_max) next_pf.push_back({il, ml[idx]});
+                        if ((int) all_next_pf.size() < pf_max) all_next_pf.push_back({il, ml[idx]});
                     }
                 }
             }
-            if (!next_pf.empty()) {
-                {
-                    std::lock_guard<std::mutex> lk(pf_mu);
-                    pf_req.swap(next_pf);
-                }
-                pf_cv.notify_one();
+            break;
+        }
+        } // end attempt loop
+        } // end chunk loop
+
+        if (fast_1cb && !all_next_pf.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                pf_req.swap(all_next_pf);
             }
-        } else if (want_logits) {
+            pf_cv.notify_one();
+        }
+
+        if (!fast_1cb && want_logits) {
             const bool do_cpu_lm = (T == 1) && output.type == GGML_TYPE_Q3_K && ev_lm && cpu_lm_frac > 0.0f;
             id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = new_enc(cb);
@@ -1540,6 +1881,7 @@ public:
             } else {
                 proj(enc, output, b_cur, (size_t) (T - 1) * hp.n_embd * sizeof(float), 1, b_logits, 0);
             }
+            const double t_lm0 = prof ? now_s() : 0.0;
             [enc endEncoding];
             [cb commit];
             if (do_cpu_lm) {
@@ -1551,6 +1893,7 @@ public:
             }
             [cb waitUntilCompleted];
             st.n_cb++;
+            if (prof) pf_lm += now_s() - t_lm0;
             if (hybrid_dec && !hybrid_pf.empty()) {
                 {
                     std::lock_guard<std::mutex> lk(pf_mu);
@@ -1565,10 +1908,13 @@ public:
         st.tokens += (uint64_t) T;
         const double t_end = now_s();
         st.t_total += t_end - t0;
-        if (prof && T == 1 && (n_past % 8 == 0)) {
-            fprintf(stderr, "  [prof] tok=%d total=%.1fms (emb=%.1f ple=%.1f drain=%.1f gpu+post=%.1f) 1cb=%d\n",
-                    n_past, (t_end - t0) * 1e3, (t_emb - t0) * 1e3, (t_ple - t_emb) * 1e3,
-                    (t_dr1 - t_dr0) * 1e3, (t_end - t_dr1) * 1e3, fast_1cb ? 1 : 0);
+        if (prof && T > 1) {
+            fprintf(stderr, "  [prof-pf] T=%d total=%.2fs (emb=%.2fs ple=%.2fs cb1=%.2fs io=%.2fs amx=%.2fs cb2=%.2fs lm=%.2fs misses=%d)\n",
+                    T, t_end - t0, t_emb - t0, t_ple - t_emb, pf_cb1, pf_io, pf_amx, pf_cb2, pf_lm, pf_misses);
+        } else if (prof && T == 1 && (n_past % 8 == 0)) {
+            fprintf(stderr, "  [prof] tok=%d total=%.1fms (ple=%.1f bak=%.1f cb1=%.1f io=%.1f cb2=%.1f lm=%.1f need=%d ret=%d mode=%d)\n",
+                    n_past, (t_end - t0) * 1e3, (t_ple - t_emb) * 1e3, pf_bak * 1e3, pf_cb1 * 1e3, pf_io * 1e3,
+                    pf_cb2 * 1e3, pf_lm * 1e3, pf_need, pf_retries, fast_1cb ? gpu_route_mode : (hybrid_dec ? 2 : 0));
         }
         return want_logits ? (const float *) b_logits.contents : nullptr;
     }

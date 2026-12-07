@@ -98,7 +98,7 @@ public:
 private:
     void run() {
 #if defined(__APPLE__)
-        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
         for (;;) {
             Job j;
@@ -115,11 +115,10 @@ private:
                 if (r <= 0) { failed = true; break; }
                 got += (size_t) r;
             }
-            {
+            if (j.counter && j.counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::lock_guard<std::mutex> l(m);
-                if (j.counter) j.counter->fetch_sub(1);
+                cv_done.notify_all();
             }
-            cv_done.notify_all();
         }
     }
 
@@ -336,7 +335,7 @@ struct MetalRuntime {
                    id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff,
                    int T, id<MTLBuffer> yb, size_t yoff) {
         const size_t row = ggml_row_size(t, ne00);
-        if (T >= 8 && t != GGML_TYPE_IQ1_M) {
+        if (T >= 4) {
             const bool bci = (ne00 % 32) != 0;
             const bool bco = (ne01 % 64) != 0 || (T % 32) != 0;
             id<MTLComputePipelineState> ps_mm = pipe_mm(t, bci, bco);

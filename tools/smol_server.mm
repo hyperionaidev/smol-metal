@@ -755,8 +755,8 @@ struct ServerConfig {
     std::string chat_template;
     int         max_ctx       = 16384;
     int         ubatch        = 512;
-    size_t      cache_mib     = 2560;
-    int         io_threads    = 4;
+    size_t      cache_mib     = 2800;
+    int         io_threads    = 12;
     bool        verbose       = true;
 };
 

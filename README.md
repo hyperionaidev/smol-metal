@@ -16,7 +16,7 @@
 
 | Model Family | GGUF `general.architecture` | Key Architecture Components | Status |
 | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `qwen4exp` / `qwen4_moe` | 40 layers (`30 × Gated DeltaNet` + `10 × QSA`), 4-stream Hyper-Connections (`hc_*`), 256 routed experts (top-8 softmax) + 1 gated shared expert, 20.5B Layer-2 Engram/PLE lazy SSD table, `Q8_0` KV cache | **`21.08 tok/s` decode** (`1 CB/tok`, 4-P-core SDOT LM-head, `4.6s` load, `1,168 MiB` resident) on 8 GB M1 |
+| **Qwen4-35B-A3B** | `qwen4exp` / `qwen4_moe` | 40 layers (`30 × Gated DeltaNet` + `10 × QSA`), 4-stream Hyper-Connections (`hc_*`), 256 routed experts (top-8 softmax) + 1 gated shared expert, 20.5B Layer-2 Engram/PLE lazy SSD table, `Q8_0` KV cache | **`75.9 tok/s` prefill** (2-wave GPU/SSD overlap + IQ1_M MM + weight-mass cap), **`12.4 tok/s` live high-quality decode** (chunked speculative exact-dominant 1-CB, `19.2–21.1 tok/s` peak, 4-P-core SDOT LM-head, `1,208 MiB` resident) on 8 GB M1 |
 | **Inkling-2-Mini (26.4B)** | `inkling2_loop` | 24 physical / 48 looped layers, 128 experts (top-8), `Q8_0` KV cache, hybrid `MTLIO → MTLSharedEvent`, dynamic Apple AMX parallel prefill | `124.8 tok/s` prefill, `18.0 tok/s` @ 16K ctx on 8 GB M1 |
 
 ### Why Qwen4-35B-A3B Fits `smol-metal` So Well
