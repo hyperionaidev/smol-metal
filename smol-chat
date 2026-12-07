@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real script directory (even when invoked via symlink in ~/.local/bin)
+SRC="${BASH_SOURCE[0]}"
+while [ -L "$SRC" ]; do
+  DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+  SRC="$(readlink "$SRC")"
+  [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
+done
+REPO_DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+
+# Prefer Python with Textual installed (e.g. Kiwi venv), else system python3
+if [ -n "${SMOL_PYTHON:-}" ] && [ -x "$SMOL_PYTHON" ]; then
+  PY="$SMOL_PYTHON"
+elif [ -x "$HOME/agent-trial/.venv/bin/python" ]; then
+  PY="$HOME/agent-trial/.venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+exec "$PY" "$REPO_DIR/tools/smol_chat.py" "$@"

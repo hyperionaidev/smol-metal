@@ -76,6 +76,9 @@ cmake --build build -j4
 
 # Benchmark prefill & decode on 8 GB / 16 GB / 24 GB Apple Silicon
 ./build/smol-check /path/to/Qwen4-35B-A3B-IQ2_XXS.gguf --ctx 16384 --ubatch 512 --cache-mib 3584
+
+# Launch the Kiwi-styled terminal chat TUI against a running smol-server
+./smol-chat --url http://100.96.111.79:8080/v1 --pick
 ```
 
 ## License
