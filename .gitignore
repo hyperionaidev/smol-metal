@@ -3,6 +3,8 @@ build/
 *.gguf
 *.bin
 *.inkpack
+*.q4pack
 *.log
+__pycache__/
 .vscode/
 .idea/

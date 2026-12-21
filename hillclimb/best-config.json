@@ -1,0 +1,95 @@
+{
+  "hardware": {
+    "host": "Mohameds-MBP",
+    "model": "MacBookPro17,1",
+    "chip": "Apple M1 (8-core GPU, 4 Firestorm P-cores + 4 Icestorm E-cores)",
+    "unified_memory_gib": 8,
+    "recommended_max_working_set_mib": 5726,
+    "peak_memory_bw_gb_s": 68.25,
+    "measured_sustained_bw_gb_s": 56.0
+  },
+  "model": {
+    "gguf": "models/Qwen4-35B-A3B-IQ1_M.gguf",
+    "size_gib": 20.29,
+    "q4pack_sidecar": "models/Qwen4-35B-A3B-IQ1_M-hot128.q4pack",
+    "q4pack_size_gib": 3.53,
+    "disjoint_calib": "hillclimb/calib_disjoint.bin"
+  },
+  "default_winner_command": "./build/smol-bench models/Qwen4-35B-A3B-IQ1_M.gguf --cache-mib 3264 --decode 64 --mode bench",
+  "promoted_defaults": {
+    "SMOL_EXPERT_PACK": "auto (<stem>-hot128.q4pack)",
+    "SMOL_DENSE_QUANT": "q4_0",
+    "SMOL_HC_QUANT": "q4_0",
+    "SMOL_LM_QUANT": "q3_k",
+    "SMOL_ROUTER_Q8": 1,
+    "SMOL_BA_F16": 1,
+    "SMOL_ASYNC_PLE": 1,
+    "SMOL_GDN_FP16": 1,
+    "SMOL_FUSE_GDN": 2,
+    "SMOL_FUSE_HC": 3,
+    "SMOL_IQ1M_V2": 3,
+    "SMOL_FUSED_RED_HC": 1,
+    "SMOL_SPLIT_DN": 1,
+    "SMOL_GQA8_PF": 1,
+    "SMOL_AMX_PF_FRAC": 0.22,
+    "SMOL_AMX_THR": 4,
+    "SMOL_AMX_MIN_NE": 8,
+    "SMOL_CPU_LM_FRAC": 0.45,
+    "SMOL_WARM_PCT": 82,
+    "SMOL_GPU_ROUTE_when_warmed": 1,
+    "SMOL_PF_CAP_when_warmed": 4,
+    "SMOL_PF_TOP1_when_warmed": 0,
+    "SMOL_PF_CACHE_PRIOR_when_warmed": 0.40
+  },
+  "optional_max_prefill_override": {
+    "env": "SMOL_PF_CAP=-1 SMOL_FORCE_REQUANT=1",
+    "pf512_tok_s": 215.2,
+    "pf128_tok_s": 141.7,
+    "decode_median_tok_s": 26.90
+  },
+  "final_qualification_results": {
+    "baseline_b0_interleaved_avg": {
+      "pf128_tok_s": 72.9,
+      "pf512_tok_s": 127.4,
+      "decode_median_tok_s": 11.79,
+      "init_s": 5.33,
+      "quality_ppl": 6.6590,
+      "quality_top1_pct": 75.5,
+      "quality_kl": 0.4920,
+      "needle_4k": "3/3 (98.9 pf / 10.92 dec)",
+      "phys_mib": 5166
+    },
+    "winner_default_zero_env_vars": {
+      "pf128_tok_s": 118.6,
+      "pf512_tok_s": 196.9,
+      "decode_median_tok_s": 27.05,
+      "decode_peak_tok_s": 27.19,
+      "loops": 0,
+      "init_s": 4.52,
+      "q4pack_warm_mib_s": 1734,
+      "quality_ppl": 5.8509,
+      "quality_top1_pct": 76.0,
+      "quality_kl": 0.5034,
+      "needle_4k": "3/3 (142.1 pf / 25.02 dec)",
+      "needle_16k": "3/3 (115.1 pf / 22.60 dec)",
+      "phys_mib": 5009
+    },
+    "winner_cached_prefill_mode": {
+      "env": "SMOL_PF_CAP=-1",
+      "pf128_tok_s": 139.5,
+      "pf512_tok_s": 208.6,
+      "decode_median_tok_s": 26.90,
+      "decode_peak_tok_s": 27.28,
+      "loops": 0,
+      "needle_16k": "3/3 (123.9 pf / 22.14 dec)",
+      "phys_mib": 4989
+    }
+  },
+  "pruning_audit": {
+    "dead_experts": 0,
+    "ple_prunable": false,
+    "layer_pruning_viable": false,
+    "moe_layer_pruning_viable": false,
+    "recommendation": "Keep all 40 layers, PLE, and 8/8 active experts; use lossless Apple Silicon Metal/AMX/SDOT kernel fusions + .q4pack contiguous NVMe streaming."
+  }
+}

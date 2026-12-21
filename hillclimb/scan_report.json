@@ -1,0 +1,31 @@
+{
+  "model": "Qwen4 35B A3B",
+  "arch": "qwen4exp",
+  "n_layer": 40, "n_embd": 2048, "n_expert": 256, "topk": 8,
+  "categories_mib": {
+    "engram_ple_table": 10986.6,
+    "gdn_dense": 480.147,
+    "hyper_connections": 239.129,
+    "lm_head": 515.312,
+    "moe_routed_exps": 7668,
+    "moe_router": 82,
+    "moe_shared_exp": 95.5938,
+    "other": 4.53906,
+    "ple_dense": 10.9062,
+    "qsa_attn_dense": 151.17,
+    "qsa_indexer": 27.5107,
+    "token_embd": 515.312
+  },
+  "experts_summary": {
+    "weak_lt_0_5_med": 0,
+    "weak_lt_0_75_med": 0,
+    "mean_zero_frac": 0,
+    "neuron_top256_energy": 0.553054,
+    "neuron_top384_energy": 0.789497,
+    "neuron_top448_energy": 0.899552,
+    "router_pairs_gt07": 61801,
+    "router_pairs_gt085": 1425
+  },
+  "lm_head": { "rows": 248320, "tiny_rows": 0, "med_norm": 0.795875 },
+  "ple": { "med_norm": 2.77542, "tiny_rows": 0, "zero_frac": 0.116234 }
+}

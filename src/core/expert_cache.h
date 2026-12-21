@@ -5,7 +5,9 @@
 #include "core/metal_runtime.h"
 #include "core/gguf_utils.h"
 #include "smol/engine.h"
+#include "smol/q4pack.h"
 
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -56,7 +58,190 @@ public:
     std::vector<ExpertGroup>     groups;
     id<MTLBuffer>                slot_map = nil; // [n_layers * n_experts] int32_t (>=0 slot, -1 SSD)
 
+    // Optional contiguous popularity-sorted .q4pack sidecar (1-read misses + sequential startup pre-warm!)
+    int                          pack_fd = -1;
+    Q4PackHeader                 pack_hdr{};
+    std::vector<Q4PackLayerMeta> pack_meta;
+    std::vector<int32_t>         pack_rank; // [n_layers * n_experts] -> 0..count-1 or -1
+    std::vector<int32_t>         pack_r2e;  // [n_layers * n_experts] -> expert id
+    std::vector<float>           pack_mass; // [n_layers * n_experts]
+
+    ~ExpertCache() {
+        if (pack_fd >= 0) { close(pack_fd); pack_fd = -1; }
+    }
+
     int32_t * slot_map_ptr() const { return slot_map ? (int32_t *) slot_map.contents : nullptr; }
+
+    bool attach_pack(const std::string & path, bool verbose) {
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+#if defined(__APPLE__)
+        fcntl(fd, F_NOCACHE, 1);
+#endif
+        Q4PackHeader hdr{};
+        if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t) sizeof(hdr) ||
+            memcmp(hdr.magic, Q4PACK_MAGIC, 4) != 0 || hdr.version != Q4PACK_VERSION ||
+            (int) hdr.n_layers != n_layers || (int) hdr.n_experts != n_experts) {
+            close(fd);
+            return false;
+        }
+        std::vector<Q4PackLayerMeta> meta(n_layers);
+        std::vector<int32_t> rank((size_t) n_layers * n_experts);
+        std::vector<int32_t> r2e((size_t) n_layers * n_experts);
+        std::vector<float>   mass((size_t) n_layers * n_experts);
+        off_t off = (off_t) sizeof(hdr);
+        auto rd = [&](void * dst, size_t n) -> bool {
+            if (pread(fd, dst, n, off) != (ssize_t) n) return false;
+            off += (off_t) n;
+            return true;
+        };
+        if (!rd(meta.data(), meta.size() * sizeof(Q4PackLayerMeta)) ||
+            !rd(rank.data(), rank.size() * sizeof(int32_t)) ||
+            !rd(r2e.data(),  r2e.size()  * sizeof(int32_t)) ||
+            !rd(mass.data(), mass.size() * sizeof(float))) {
+            close(fd);
+            return false;
+        }
+        // Validate per-layer byte sizes & types match GGUF
+        for (int il = 0; il < n_layers; ++il) {
+            if (meta[il].count == 0) continue;
+            const auto & d = layers[il];
+            if (meta[il].gu_bytes != d.gu_bytes || meta[il].up_bytes != d.up_bytes ||
+                meta[il].dn_bytes != d.dn_bytes || (ggml_type) meta[il].gu_type != d.gu_type ||
+                (ggml_type) meta[il].dn_type != d.dn_type) {
+                close(fd);
+                return false;
+            }
+        }
+        if (pack_fd >= 0) close(pack_fd);
+        pack_fd   = fd;
+        pack_hdr  = hdr;
+        pack_meta = std::move(meta);
+        pack_rank = std::move(rank);
+        pack_r2e  = std::move(r2e);
+        pack_mass = std::move(mass);
+        if (verbose) {
+            fprintf(stderr, "smol: attached contiguous .q4pack %s (top-%u/%d experts/layer)\n",
+                    path.c_str(), pack_hdr.n_packed_max, n_experts);
+        }
+        return true;
+    }
+
+    // Sequential multi-MB burst pre-warming directly from .q4pack (2.5-3x faster cold start, <=32 MiB staging!)
+    bool warm_from_pack(int warm_pct, bool verbose) {
+        if (pack_fd < 0 || pack_mass.empty()) return false;
+        const double tw0 = now_s();
+        const int pct_use = std::clamp(warm_pct, 10, 98);
+        std::vector<int> layer_take(n_layers, 0);
+        for (size_t g = 0; g < groups.size(); ++g) {
+            const int n_slots = groups[g].n_slots;
+            std::vector<std::pair<float, std::pair<int, int>>> cands;
+            for (int il = 0; il < n_layers; ++il) {
+                if (layers[il].group != (int) g || pack_meta[il].count == 0) continue;
+                float lsum = 0.0f;
+                for (int e = 0; e < n_experts; ++e) lsum += pack_mass[(size_t) il * n_experts + e];
+                const float inv = lsum > 0.0f ? (1.0f / lsum) : 1.0f;
+                for (uint32_t r = 0; r < pack_meta[il].count; ++r) {
+                    const int ex = pack_r2e[(size_t) il * n_experts + r];
+                    cands.push_back({pack_mass[(size_t) il * n_experts + ex] * inv, {il, (int) r}});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            const int take = std::min((int) cands.size(), std::max(1, (n_slots * pct_use) / 100));
+            for (int i = 0; i < take; ++i) {
+                const int il = cands[i].second.first;
+                const int r  = cands[i].second.second;
+                if (r + 1 > layer_take[il]) layer_take[il] = r + 1;
+            }
+        }
+
+        // Pre-assign contiguous cache slots per layer
+        struct WarmLayerJob { int il; int count; std::vector<int> slots; };
+        std::vector<WarmLayerJob> wjobs;
+        int32_t * smp = slot_map_ptr();
+        size_t total_warm = 0;
+        size_t total_bytes = 0;
+        for (int il = 0; il < n_layers; ++il) {
+            const int cnt = std::min(layer_take[il], (int) pack_meta[il].count);
+            if (cnt <= 0) continue;
+            auto & gr = groups[layers[il].group];
+            WarmLayerJob wj;
+            wj.il = il; wj.count = cnt; wj.slots.resize(cnt);
+            for (int r = 0; r < cnt; ++r) {
+                const int ex = pack_r2e[(size_t) il * n_experts + r];
+                const int64_t key = (int64_t) il * n_experts + ex;
+                const int vic = gr.lru.front();
+                if (gr.key_of[vic] >= 0) {
+                    gr.slot_of.erase(gr.key_of[vic]);
+                    if (smp) smp[gr.key_of[vic]] = -1;
+                }
+                gr.key_of[vic] = key;
+                gr.slot_of[key] = vic;
+                if (smp) smp[key] = vic;
+                gr.lfu_score[vic] = 0.25f;
+                gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[vic]);
+                wj.slots[r] = vic;
+            }
+            total_warm  += (size_t) cnt;
+            total_bytes += (size_t) cnt * gr.stride;
+            wjobs.push_back(std::move(wj));
+        }
+
+        // Sequential 16-expert (~10.5 MiB) burst reads across 2 concurrent threads -> full NVMe bandwidth, ~21 MiB peak RAM!
+        const int fd = pack_fd;
+        dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t tid) {
+            std::vector<uint8_t> stage;
+            for (size_t wi = tid; wi < wjobs.size(); wi += 2) {
+                const auto & wj = wjobs[wi];
+                const auto & m  = pack_meta[wj.il];
+                const auto & gr = groups[layers[wj.il].group];
+                const size_t stride = gr.stride;
+                const int chunk = 16;
+                stage.resize((size_t) chunk * stride);
+                for (int r0 = 0; r0 < wj.count; r0 += chunk) {
+                    const int n = std::min(chunk, wj.count - r0);
+                    const size_t nbytes = (size_t) n * stride;
+                    const off_t foff = (off_t) (m.data_off + (uint64_t) r0 * stride);
+                    if (pread(fd, stage.data(), nbytes, foff) != (ssize_t) nbytes) continue;
+                    for (int j = 0; j < n; ++j) {
+                        const int sl = wj.slots[r0 + j];
+                        const uint8_t * p = stage.data() + (size_t) j * stride;
+                        memcpy((uint8_t *) gr.gu_bank.contents + (size_t) sl * gr.gu_bytes, p, gr.gu_bytes);
+                        p += gr.gu_bytes;
+                        if (gr.split_gu) {
+                            memcpy((uint8_t *) gr.up_bank.contents + (size_t) sl * gr.up_bytes, p, gr.up_bytes);
+                            p += gr.up_bytes;
+                        }
+                        memcpy((uint8_t *) gr.dn_bank.contents + (size_t) sl * gr.dn_bytes, p, gr.dn_bytes);
+                    }
+                }
+            }
+        });
+
+        if (verbose) {
+            const double dt = now_s() - tw0;
+            fprintf(stderr, "smol: sequentially pre-warmed %zu experts from .q4pack in %.2f s (%.1f MiB, %.0f MiB/s)\n",
+                    total_warm, dt, total_bytes / 1048576.0, (total_bytes / 1048576.0) / std::max(dt, 1e-6));
+        }
+        return true;
+    }
+
+    // Read a single expert from .q4pack (1 contiguous pread) if present; returns false if caller should fall back to GGUF.
+    bool read_expert_from_pack(int il, int ex, uint8_t * gu_dst, uint8_t * up_dst, uint8_t * dn_dst) const {
+        if (pack_fd < 0) return false;
+        const int32_t r = pack_rank[(size_t) il * n_experts + ex];
+        if (r < 0) return false;
+        const auto & m = pack_meta[il];
+        const size_t stride = (size_t) (m.gu_bytes + m.up_bytes + m.dn_bytes);
+        std::vector<uint8_t> tmp(stride);
+        const off_t foff = (off_t) (m.data_off + (uint64_t) r * stride);
+        if (pread(pack_fd, tmp.data(), stride, foff) != (ssize_t) stride) return false;
+        const uint8_t * p = tmp.data();
+        memcpy(gu_dst, p, (size_t) m.gu_bytes); p += m.gu_bytes;
+        if (m.split_gu && up_dst) { memcpy(up_dst, p, (size_t) m.up_bytes); p += m.up_bytes; }
+        memcpy(dn_dst, p, (size_t) m.dn_bytes);
+        return true;
+    }
 
     bool init(MetalRuntime & rt, int n_l, int n_e, const std::vector<ExpertLayerDesc> & descs,
               size_t cache_mib, bool verbose, std::string & err) {
@@ -183,6 +368,8 @@ public:
         const bool use_mtlio_batch = rt.use_mtlio && rt.io_queue && rt.io_file &&
                                      (((int) miss.size() <= 8) || pf_io_mode == 1);
 
+        struct PackJob { int il, ex, vic; uint64_t off; size_t stride; };
+        std::vector<PackJob> pjobs;
         for (int idx : miss) {
             // Pick victim: lowest Aged-LFU among unpinned slots (fast scan of LRU front 32 entries)
             int vic = -1;
@@ -214,6 +401,12 @@ public:
             st.misses++;
             st.bytes_read += gr.stride;
 
+            const int32_t pr = (pack_fd >= 0) ? pack_rank[key] : -1;
+            if (pr >= 0) {
+                pjobs.push_back({il, ex[idx], vic, pack_meta[il].data_off + (uint64_t) pr * gr.stride, gr.stride});
+                continue;
+            }
+
             auto enqueue = [&](uint64_t off, size_t len, id<MTLBuffer> b, size_t dst_off) {
                 if (use_mtlio_batch) {
                     mjobs.push_back({off, len, b, dst_off});
@@ -229,6 +422,24 @@ public:
         }
 
         const double t0 = now_s();
+        if (!pjobs.empty()) {
+            std::sort(pjobs.begin(), pjobs.end(), [](const PackJob & a, const PackJob & b) { return a.off < b.off; });
+            const int fd = pack_fd;
+            const size_t nt = std::min<size_t>(4, pjobs.size());
+            dispatch_apply(nt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t tid) {
+                std::vector<uint8_t> tmp(gr.stride);
+                for (size_t i = tid; i < pjobs.size(); i += nt) {
+                    const auto & pj = pjobs[i];
+                    if (pread(fd, tmp.data(), pj.stride, (off_t) pj.off) != (ssize_t) pj.stride) continue;
+                    const uint8_t * p = tmp.data();
+                    memcpy((uint8_t *) gr.gu_bank.contents + (size_t) pj.vic * gr.gu_bytes, p, gr.gu_bytes); p += gr.gu_bytes;
+                    if (gr.split_gu) {
+                        memcpy((uint8_t *) gr.up_bank.contents + (size_t) pj.vic * gr.up_bytes, p, gr.up_bytes); p += gr.up_bytes;
+                    }
+                    memcpy((uint8_t *) gr.dn_bank.contents + (size_t) pj.vic * gr.dn_bytes, p, gr.dn_bytes);
+                }
+            });
+        }
         if (use_mtlio_batch && !mjobs.empty()) {
             std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
             if (@available(macOS 13.0, *)) {

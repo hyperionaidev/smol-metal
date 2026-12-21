@@ -67,6 +67,14 @@ const float * Engine::eval_verify(const int32_t * tokens, int T) {
     return p->backend ? p->backend->eval_verify(tokens, T) : nullptr;
 }
 void Engine::rollback(int n_keep) { if (p->backend) p->backend->rollback(n_keep); }
+bool Engine::init_draft(const std::string & path, std::string & err) {
+    if (!p->backend) { err = "engine not initialized"; return false; }
+    return p->backend->init_draft(path, err);
+}
+bool Engine::has_draft() const { return p->backend ? p->backend->has_draft() : false; }
+std::vector<int32_t> Engine::draft_tokens(int32_t anchor_tok, int max_draft, float p_min) {
+    return p->backend ? p->backend->draft_tokens(anchor_tok, max_draft, p_min) : std::vector<int32_t>{};
+}
 std::string Engine::arch_name() const { return p->backend ? p->backend->arch_name() : ""; }
 int Engine::n_vocab() const { return p->backend ? p->backend->n_vocab() : 0; }
 int Engine::n_vocab_pad() const { return p->backend ? p->backend->n_vocab_pad() : 0; }

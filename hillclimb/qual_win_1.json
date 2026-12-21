@@ -1,0 +1,2 @@
+{"label":"WINNER_1","mode":"bench","init_s":4.30472,"pf128_tok_s":138.251,"pf512_tok_s":207.034,"dec_med_tok_s":26.8961,"loops":0,"hit_pct":97.268,"phys_mib":5019.68,"metal_mib":4905.08}
+{"label":"WINNER_1","mode":"bench","init_s":4.55338,"pf128_tok_s":111.006,"pf512_tok_s":196.943,"dec_med_tok_s":27.0474,"loops":0,"hit_pct":97.2364,"phys_mib":5009.49,"metal_mib":4905.08}

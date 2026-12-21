@@ -58,6 +58,11 @@ public:
     const float * eval_verify(const int32_t * tokens, int T);
     void rollback(int n_keep);
 
+    // Optional native draft model (e.g., DFlash2 block-8 parallel drafter)
+    bool init_draft(const std::string & path, std::string & err);
+    bool has_draft() const;
+    std::vector<int32_t> draft_tokens(int32_t anchor_tok, int max_draft, float p_min = 0.0f);
+
     std::string arch_name() const;
     int         n_vocab() const;
     int         n_vocab_pad() const;

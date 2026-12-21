@@ -1,0 +1,2 @@
+{"label":"B0_CTRL_2","mode":"bench","init_s":5.29279,"pf128_tok_s":76.5239,"pf512_tok_s":128.626,"dec_med_tok_s":12.1141,"loops":0,"hit_pct":94.1029,"phys_mib":5157.5,"metal_mib":5041.64}
+{"label":"B0_CTRL_2","mode":"bench","init_s":5.40186,"pf128_tok_s":69.4718,"pf512_tok_s":125.28,"dec_med_tok_s":11.3625,"loops":0,"hit_pct":93.3851,"phys_mib":5157.69,"metal_mib":5041.64}

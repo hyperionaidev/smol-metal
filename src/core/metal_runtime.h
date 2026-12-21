@@ -279,13 +279,13 @@ struct MetalRuntime {
         }
     }
 
-    id<MTLComputePipelineState> pipe_mv_named(const std::string & fn, int nsg) {
-        const std::string key = fn + "|mv|" + std::to_string(nsg);
+    id<MTLComputePipelineState> pipe_mv_named(const std::string & fn, int nsg, bool split = false) {
+        const std::string key = fn + "|mv|" + std::to_string(nsg) + "|" + (split ? "1" : "0");
         auto it = pso.find(key);
         if (it != pso.end()) return it->second;
         MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
         int16_t v_nsg = (int16_t) nsg, one = 1;
-        bool v_split = false;
+        bool v_split = split;
         [cv setConstantValue:&v_nsg   type:MTLDataTypeShort atIndex:FC_MUL_MV + 0];
         [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 2];
         [cv setConstantValue:&one     type:MTLDataTypeShort atIndex:FC_MUL_MV + 3];
@@ -306,7 +306,16 @@ struct MetalRuntime {
         return ps;
     }
 
+    id<MTLComputePipelineState> fast_mv_pso[GGML_TYPE_COUNT] = {};
+
     id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, const char * suffix) {
+        if (suffix[0] == '\0' && (int) t < (int) GGML_TYPE_COUNT && !mv_params(t, 2048).row_grid) {
+            if (!fast_mv_pso[t]) {
+                const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32";
+                fast_mv_pso[t] = pipe_mv_named(fn, nsg);
+            }
+            return fast_mv_pso[t];
+        }
         const std::string fn = std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix;
         return pipe_mv_named(fn, nsg);
     }
@@ -335,7 +344,7 @@ struct MetalRuntime {
                    id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff,
                    int T, id<MTLBuffer> yb, size_t yoff) {
         const size_t row = ggml_row_size(t, ne00);
-        if (T >= 4) {
+        if ((T >= 8 || ((t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS) && T >= 5)) && ne01 >= 64) {
             const bool bci = (ne00 % 32) != 0;
             const bool bco = (ne01 % 64) != 0 || (T % 32) != 0;
             id<MTLComputePipelineState> ps_mm = pipe_mm(t, bci, bco);
